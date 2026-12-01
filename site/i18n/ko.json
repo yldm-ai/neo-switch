@@ -75,7 +75,7 @@
   "cred_vertex_signin": "Google Cloud Application Default Credentials",
   "cred_vertex_notes": "접근 가능 여부는 프로젝트와 리전에 따라 다릅니다.",
   "warn_title": "Antigravity 약관.",
-  "warn_body": "<a href=\"https://antigravity.google/terms\">Google Antigravity 서비스 약관</a>(제6조)은 서드파티 소프트웨어를 통해 Antigravity에 접근하는 것을 위반으로 보며, Google이 관련된 Antigravity 계정을 정지하거나 해지할 수 있습니다. Antigravity OAuth를 통해 Claude Code를 라우팅하는 것은 이 규정에 해당합니다. 로그인하는 계정에 대해 이 위험을 감수할 수 있을 때만 사용하고, 그렇지 않다면 Gemini API 키나 Vertex AI를 사용하세요.",
+  "warn_body": "<a href=\"https://antigravity.google/terms\">Google Antigravity 서비스 약관</a>(제6조)은 수정되지 않은 <code>agy</code>를 ACP를 통해 서드파티 UI나 서브에이전트로 실행하는 것은 허용하지만, Antigravity 하네스를 외부 에이전트 루프용 원시 모델 프록시(raw model proxy)로 전용하는 것은 금지합니다. Antigravity OAuth를 통해 Claude Code를 라우팅하는 것은 이 규정에 해당하며 Antigravity 접근이 정지될 수 있습니다(이의 제기 경로가 있으며, Google은 일반 Google 계정에는 영향을 주지 않는다고 명시합니다). 이 위험을 감수할 수 있을 때만 사용하고, 그렇지 않다면 Gemini API 키나 Vertex AI를 사용하세요.",
   "compat_sub": "모든 변경마다 실제 Claude Code CLI를 NeoSwitch로 통과시키는 자동화 엔드투엔드 테스트가 실행되며, 실제 모델이 도구 프로토콜을 얼마나 잘 따르는지는 일상 코딩에서 검증하고 있습니다.",
   "compat_th_capability": "기능",
   "row_streaming": "텍스트 스트리밍",

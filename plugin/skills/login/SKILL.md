@@ -1,5 +1,5 @@
 ---
-description: Sign in with your Google account through Google's Antigravity sign-in, installing Google's agy CLI first when it is missing, and switch this project to Gemini 4 Neon. It opens a browser and also shows a link, so a computer reached over SSH signs in from any device by pasting back the code; run it again to switch Google accounts. Google may suspend accounts used this way
+description: Sign in with your Google account through Google's Antigravity sign-in, installing Google's agy CLI first when it is missing, and switch this project to Gemini 4 Neon. It opens a browser and also shows a link, so a computer reached over SSH signs in from any device by pasting back the code; run it again to switch Google accounts. Google may suspend Antigravity access used this way (broader Google account unaffected)
 argument-hint: "[code | cancel]"
 disable-model-invocation: true
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/plugin/neoswitch.sh *)

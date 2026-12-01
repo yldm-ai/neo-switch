@@ -43,7 +43,7 @@ Google이나 Claude Code가 NeoSwitch가 의존하는 부분을 바꿨을 때 �
 Google 약관 경고를 보여 주고, 공식 [Antigravity CLI(`agy`)](https://antigravity.google/download)가 없으면 `~/.local/bin`에 자동 설치한 뒤(약 230 MB) 브라우저에서 Google 로그인을 열고 이 세션을 켭니다. 원격/SSH 머신을 위한 링크도 함께 출력하므로 아무 기기에서 로그인한 뒤 Claude Code 2.1.326+ 대화 상자에 코드를 붙여 넣으세요(구버전, WSL, SSH 데스크톱 앱에서는 `/neoswitch:login <code>` 실행). 계정 전환은 `/neoswitch:login` 재실행, 현재 계정 유지는 `/neoswitch:login cancel`입니다. API 키나 Vertex AI를 쓰려면 [docs/cli.md](../docs/cli.md#gemini-api-key)(영어)를 보세요.
 
 > [!WARNING]
-> [Google Antigravity 서비스 약관](https://antigravity.google/terms)(제6조)은 다른 도구를 통해 Antigravity를 쓰는 것을 금지하며, NeoSwitch는 그런 도구에 해당합니다. Google은 그렇게 쓰는 사람의 Antigravity 계정을 정지하거나 해지할 수 있습니다. `/neoswitch:login`은 매번 이 경고를 다시 보여 줍니다. 이 위험을 받아들일 수 없다면 로그인하지 마세요.
+> [Google Antigravity 서비스 약관](https://antigravity.google/terms)(제6조)은 수정되지 않은 `agy`를 ACP를 통해 서드파티 UI나 서브에이전트로 실행하는 것은 허용하지만, Antigravity 하네스를 외부 에이전트 루프용 원시 모델 프록시(raw model proxy)로 전용하는 것은 금지하며 NeoSwitch의 Claude Code 라우팅이 이에 해당합니다. 위반 시 Antigravity 접근이 정지될 수 있습니다(이의 제기 경로가 있으며, Google은 일반 Google 계정에는 영향을 주지 않는다고 명시합니다). `/neoswitch:login`은 매번 이 경고를 다시 보여 줍니다. 이 위험을 받아들일 수 없다면 로그인하지 말고 대신 Gemini API 키나 Vertex AI를 사용하세요.
 
 **3. 다음 메시지를 보내세요.** 이 세션은 다음 메시지부터 Gemini 4 Neon을 쓰며, 다른 창과 새 세션은 계속 Claude를 씁니다. 게이트웨이를 통해 시작해 재시작을 요청하면 게이트웨이 없이 같은 프로젝트에서 `claude`를 다시 실행하세요.
 

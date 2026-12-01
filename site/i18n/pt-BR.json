@@ -75,7 +75,7 @@
   "cred_vertex_signin": "Application Default Credentials do Google Cloud",
   "cred_vertex_notes": "O acesso depende do seu projeto e da sua região.",
   "warn_title": "Termos do Antigravity.",
-  "warn_body": "Os <a href=\"https://antigravity.google/terms\">Termos de Serviço do Google Antigravity</a> (seção 6) tratam o acesso ao Antigravity por software de terceiros como violação, e o Google pode suspender ou encerrar as contas do Antigravity envolvidas. Rotear o Claude Code pelo Antigravity OAuth se enquadra nessa regra. Use esse caminho apenas se você aceitar esse risco para a conta com que faz login; caso contrário, use uma chave de API do Gemini ou o Vertex AI.",
+  "warn_body": "Os <a href=\"https://antigravity.google/terms\">Termos de Serviço do Google Antigravity</a> (seção 6) permitem executar o <code>agy</code> sem modificações via ACP em uma interface de terceiros ou como subagente, mas proíbem reaproveitar o harness do Antigravity como um proxy de modelo bruto (raw model proxy) para um loop de agente externo. Rotear o Claude Code pelo Antigravity OAuth se enquadra nessa regra e pode suspender seu acesso ao Antigravity (com recurso para reativação; o Google afirma que isso não afeta sua conta Google geral). Use esse caminho apenas se você aceitar esse risco; caso contrário, use uma chave de API do Gemini ou o Vertex AI.",
   "compat_sub": "Uma suíte automatizada de ponta a ponta executa a CLI real do Claude Code pelo NeoSwitch a cada mudança; quão bem um modelo real segue o protocolo de ferramentas é exercitado no uso diário de programação.",
   "compat_th_capability": "Recurso",
   "row_streaming": "Streaming de texto",

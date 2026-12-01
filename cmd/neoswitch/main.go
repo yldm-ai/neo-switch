@@ -256,7 +256,7 @@ func doctor() error {
 }
 
 // antigravityTermsWarning is shown wherever NeoSwitch starts or checks the Antigravity OAuth route.
-const antigravityTermsWarning = "warning: the Google Antigravity Terms of Service forbid accessing Antigravity through third-party tools, and Google may suspend Antigravity accounts that do. Routing Claude Code through Antigravity OAuth falls under that rule; use a Gemini API key or Vertex AI instead."
+const antigravityTermsWarning = "warning: the Google Antigravity Terms of Service (section 6) allow unmodified agy via ACP in a third-party UI or as a subagent, but forbid using the Antigravity harness as a raw model proxy for an external agent loop. Routing Claude Code through Antigravity OAuth falls under that rule and may suspend your Antigravity access (with an appeal path; your broader Google account is unaffected). Use a Gemini API key or Vertex AI to avoid that risk."
 
 // models lists the models the configured credentials can use, marking the configured one.
 func models() error {
