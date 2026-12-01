@@ -75,6 +75,142 @@ func TestParseAnswerReportsAMalformedToolCall(t *testing.T) {
 	}
 }
 
+func TestACPRewritesAToolCallAppendedToPlainText(t *testing.T) {
+	req := textRequest("Update the fixture item.")
+	req.Config = &genai.GenerateContentConfig{Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "fixture_update"}}}}}
+	for _, stream := range []bool{false, true} {
+		name := "generate"
+		if stream {
+			name = "stream"
+		}
+		for _, twice := range []bool{false, true} {
+			mode := "tool-after-prose"
+			if twice {
+				mode += "-twice"
+			}
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				a := newFakeACP(t, mode)
+				var parts []*genai.Part
+				var err error
+				collect := func(resp *genai.GenerateContentResponse, callErr error) {
+					if resp != nil {
+						parts = append(parts, resp.Candidates[0].Content.Parts...)
+					}
+					if callErr != nil {
+						err = callErr
+					}
+				}
+				if stream {
+					for resp, callErr := range a.Stream(context.Background(), req) {
+						collect(resp, callErr)
+					}
+				} else {
+					collect(a.Generate(context.Background(), req))
+				}
+				if twice {
+					// The prose before the envelope may already be streamed; the envelope itself never is.
+					var retryable *translate.RetryableError
+					if !errors.As(err, &retryable) || (!stream && len(parts) != 0) {
+						t.Fatalf("parts=%v, err=%v; want a retryable error", parts, err)
+					}
+					for _, part := range parts {
+						if part.FunctionCall != nil || strings.Contains(part.Text, "{") {
+							t.Fatalf("parts=%v; the envelope reached Claude Code", parts)
+						}
+					}
+					return
+				}
+				// Streamed, the prose arrives in chunks as it is written; the tool call comes last.
+				var text strings.Builder
+				for _, part := range parts[:max(len(parts)-1, 0)] {
+					text.WriteString(part.Text)
+				}
+				if err != nil || len(parts) < 2 || text.String() != "Updating the item now." {
+					t.Fatalf("parts=%v, err=%v; want clean text and a new tool call", parts, err)
+				}
+				call := parts[len(parts)-1].FunctionCall
+				if call == nil || call.Name != "fixture_update" || call.Args["value"] != "sx 2" {
+					t.Fatalf("call=%v; want the same session's second answer, not the original call", call)
+				}
+			})
+		}
+	}
+}
+
+// A tool envelope after prose is recognized whatever separates the two, and while streaming the prose is shown at once and the envelope never.
+func TestToolUseAfterProse(t *testing.T) {
+	envelope := `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}}`
+	names := map[string]struct{}{"Read": {}}
+	for _, prose := range []string{"Reading it now.", "Reading it now. ", "Reading it now.\n", "Reading it now.\n\n", "Let me read the file:", "Let me read the file:\n", "Reading it now", "Map {a} first, then "} {
+		answer := prose + envelope
+		if !toolUseAfterProse(answer, names) {
+			t.Errorf("%q: not recognized", answer)
+		}
+		d := envelopeDecoder{toolNames: names}
+		var streamed string
+		for i := range len(answer) {
+			streamed += d.feed(answer[i : i+1])
+		}
+		if streamed != prose {
+			t.Errorf("%q: streamed %q before the turn ended, want %q", answer, streamed, prose)
+		}
+		var malformed *malformedToolUseError
+		if _, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn}); !errors.As(err, &malformed) || !malformed.afterProse {
+			t.Errorf("%q: finish err %v, want a tool call after prose", answer, err)
+		}
+	}
+	for _, answer := range []string{
+		"Reading it now." + `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}} and more`,
+		"Reading it now." + `{"tool_use":{"name":"Read","input":"a.go"}}`,
+		"Reading it now." + `{"tool_use":{"name":"Read","input":{}},"text":"x"}`,
+	} {
+		if toolUseAfterProse(answer, names) {
+			t.Errorf("%q: recognized", answer)
+		}
+	}
+	// Plain text with tools offered streams as it arrives.
+	d := envelopeDecoder{toolNames: names}
+	if got := d.feed("A plain answer with {braces} and "); got != "A plain answer with {braces} and " {
+		t.Errorf("streamed %q", got)
+	}
+	if got := d.feed("more."); got != "more." {
+		t.Errorf("streamed %q", got)
+	}
+}
+
+func TestACPKeepsToolExamplesAsText(t *testing.T) {
+	envelope := `{"tool_use":{"name":"fixture_update","input":{}}}`
+	offered := map[string]struct{}{"fixture_update": {}}
+	for _, tc := range []struct {
+		name, text string
+		names      map[string]struct{}
+	}{
+		{"fenced example", "Example:\n```json\n" + envelope + "\n```", offered},
+		{"inline example", "Example: `" + envelope + "`", offered},
+		{"plain prose", "The item was updated.", offered},
+		{"unoffered name", "Example." + envelope, map[string]struct{}{"other": {}}},
+		{"tools disabled", "Example." + envelope, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := envelopeDecoder{toolNames: tc.names}
+			first := d.feed(tc.text)
+			parts, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, part := range parts {
+				if part.FunctionCall != nil {
+					t.Fatal("an example must not become a tool call")
+				}
+				first += part.Text
+			}
+			if first != tc.text {
+				t.Fatalf("text changed: %q, want %q", first, tc.text)
+			}
+		})
+	}
+}
+
 // A text answer with quotes the model did not escape is read as text, and streamed byte by byte it shows exactly that text: the quote that ends the string is the last one, before the closing brace. With a tool call after the text the quotes cannot be resolved, so it is a malformed tool call.
 func TestStrayQuotesInText(t *testing.T) {
 	for _, tc := range []struct{ answer, want string }{
@@ -109,7 +245,7 @@ func TestStrayQuotesInText(t *testing.T) {
 		t.Errorf("text with a stray quote before a tool call: err %v, want a malformed tool call", err)
 	}
 	cut := `{"text":"say "hi`
-	if parts, exact, err := acpAnswerParts(cut, acp.PromptResponse{StopReason: acp.StopReasonMaxTokens}); err != nil || exact || len(parts) != 1 || parts[0].Text != cut {
+	if parts, exact, err := acpAnswerParts(cut, acp.PromptResponse{StopReason: acp.StopReasonMaxTokens}, nil); err != nil || exact || len(parts) != 1 || parts[0].Text != cut {
 		t.Errorf("cut-off text: parts %#v, exact %v, err %v; want it passed on as written", parts, exact, err)
 	}
 }
@@ -228,7 +364,7 @@ func TestHistoryKeyIgnoresTheInputClaudeCodeEchoesForAToolCall(t *testing.T) {
 // A tool call cut off by the output limit is not written again, which would run into the same limit: it is passed on as text with that stop reason, as before.
 func TestACPAnswerPartsPassesOnAToolCallCutOffByTheOutputLimit(t *testing.T) {
 	raw := `{"tool_use":{"name":"Write","input":{"content":"long`
-	parts, exact, err := acpAnswerParts(raw, acp.PromptResponse{StopReason: acp.StopReasonMaxTokens})
+	parts, exact, err := acpAnswerParts(raw, acp.PromptResponse{StopReason: acp.StopReasonMaxTokens}, nil)
 	if err != nil || exact || len(parts) != 1 || parts[0].Text != raw {
 		t.Fatalf("parts=%#v exact=%v err=%v", parts, exact, err)
 	}
