@@ -40,7 +40,7 @@ const (
 )
 
 var (
-	safeguardTimeout      = 20 * time.Second
+	safeguardTimeout      = 30 * time.Second
 	safeguardPingInterval = 4 * time.Second
 	safeguardLogger       = slog.New(slog.NewTextHandler(os.Stderr, nil))
 )
@@ -169,6 +169,7 @@ func runSafeguardJudge(parentCtx context.Context, backend Backend, req anthropic
 		return nil, "error"
 	}
 	system, prompt := buildSafeguardPrompt(req, sg, tools)
+	started := time.Now()
 	judgeCtx, cancel := context.WithTimeout(parentCtx, safeguardTimeout)
 	defer cancel()
 
@@ -204,11 +205,12 @@ func runSafeguardJudge(parentCtx context.Context, backend Backend, req anthropic
 		res = <-done
 	}
 	if res.err != nil {
+		elapsed := time.Since(started).Round(time.Millisecond)
 		if errors.Is(res.err, context.DeadlineExceeded) || errors.Is(judgeCtx.Err(), context.DeadlineExceeded) {
-			safeguardLogger.Warn("Auto Mode safeguard classifier timed out")
+			safeguardLogger.Warn("Auto Mode safeguard classifier timed out", "elapsed", elapsed, "tools", len(tools), "prompt_bytes", len(prompt))
 			return nil, "timeout"
 		}
-		safeguardLogger.Warn("Auto Mode safeguard classifier failed", "error", res.err)
+		safeguardLogger.Warn("Auto Mode safeguard classifier failed", "elapsed", elapsed, "tools", len(tools), "prompt_bytes", len(prompt), "error", res.err)
 		return nil, "error"
 	}
 	verdicts, err := parseSafeguardVerdicts(res.raw, tools)

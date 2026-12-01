@@ -35,15 +35,13 @@ type AntigravityACP struct {
 	path  string
 	agent string
 	model string
-	// background answers Claude Code's background requests that read the conversation without building on it, such as prompt suggestions and session titles, "" for the main model (see backgroundModelFor).
-	background string
-	cwd        string
+	// background answers Claude Code's background requests that read the conversation without building on it, such as prompt suggestions and session titles, "" for the main model (see backgroundModelConfig).
+	background         string
+	backgroundExplicit bool
+	cwd                string
 
 	mu   sync.Mutex
 	conn *acpConn
-
-	// backgroundMissing is set once the plan turned out not to offer the background model, which is logged once.
-	backgroundMissing atomic.Bool
 
 	// unguarded is set for good once agy ran a tool without the tool guard (acp_guard.go): every later request is refused.
 	unguarded atomic.Bool
@@ -113,7 +111,8 @@ func NewAntigravityACPFromEnv(ctx context.Context) (*AntigravityACP, error) {
 	if model == "" {
 		model = DefaultModel
 	}
-	return &AntigravityACP{path: path, agent: agent, model: model, background: backgroundModel(model), cwd: cwd}, nil
+	bg, bgExplicit := backgroundModelConfig(model)
+	return &AntigravityACP{path: path, agent: agent, model: model, background: bg, backgroundExplicit: bgExplicit, cwd: cwd}, nil
 }
 
 func (a *AntigravityACP) Model() string { return a.model }
@@ -385,17 +384,23 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 	if err != nil {
 		return nil, err
 	}
-	x := &acpExchange{c: c, contents: req.Contents, model: a.modelFor(req)}
+	isBg := backgroundRequest(req)
+	x := &acpExchange{c: c, contents: req.Contents, model: a.modelFor(c, req)}
 	x.role, x.owner = originRole(req.Origin)
 	keys := historyKeys(req.Contents)
 	pieces, continued := a.continuation(x, req, keys)
 	fresh := x.session == nil
 	if fresh {
+		kind := sessionModelMain
+		if isBg && x.model != a.model {
+			kind = sessionModelBackground
+		}
 		// Only NeoSwitch's own instructions go in the session system prompt; Claude Code's system instructions and tool definitions stay in the prompt (see acpAnswerInstructions).
-		if x.session, err = a.newSession(ctx, c, x.model, acpAnswerInstructions); err != nil {
+		if x.session, err = a.newSession(ctx, c, x.model, acpAnswerInstructions, kind); err != nil {
 			c.release()
 			return nil, err
 		}
+		x.model = x.session.model
 		pieces = a.freshPieces(x.session, req, c.imagePrompts)
 		if x.role == roleOther && len(req.Contents) > 0 {
 			x.branch = keys[len(req.Contents)-1]
@@ -413,6 +418,15 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		}
 		acpLogger.Warn("Antigravity conversation sent in several prompts, as it is too long for one", "prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind)
 	}
+	targetLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
+	if isBg {
+		// Fast background models like gemini-4-hydrogen offer xhigh; keep prompt suggestions and titles at low thinking.
+		targetLevel = acp.SessionConfigValueId("low")
+	}
+	finalLevel := targetLevel
+	if finalLevel == "" {
+		finalLevel = x.session.defaultLevel
+	}
 	for i, prompt := range prompts {
 		var textSink, thoughtSink func(string)
 		if i == len(prompts)-1 {
@@ -421,7 +435,14 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				thoughtSink = onThought
 			}
 		}
-		if x.result, err = a.prompt(ctx, c, x.session, prompt, acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel))), answerUpdates(textSink, thoughtSink)); err != nil {
+		promptLevel := targetLevel
+		if i < len(prompts)-1 && finalLevel != "" {
+			// Intermediate replay prompts only ask agy to reply "ok"; run them at low thinking so multi-prompt replay does not burn minutes on high/xhigh.
+			promptLevel = acp.SessionConfigValueId("low")
+		} else if i == len(prompts)-1 && len(prompts) > 1 && finalLevel != "" {
+			promptLevel = finalLevel
+		}
+		if x.result, err = a.prompt(ctx, c, x.session, prompt, promptLevel, answerUpdates(textSink, thoughtSink)); err != nil {
 			c.closeSessions([]*acpSession{x.session})
 			c.release()
 			return nil, err
@@ -528,8 +549,16 @@ func (a *AntigravityACP) freshPieces(s *acpSession, req translate.Request, accep
 	return conversationPieces(req, acceptImages)
 }
 
-// newSession opens a session answering with model. When systemPrompt is non-empty and agy advertises _meta.antigravity.systemPrompt.append, it is attached on session/new so agy pins it in the session's system prompt; it must be NeoSwitch's own text, never Claude Code's (see acpAnswerInstructions). A background model the account's plan does not offer gives way to the main model: background requests are no reason to fail.
-func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, systemPrompt string) (*acpSession, error) {
+type sessionModelKind int
+
+const (
+	sessionModelMain sessionModelKind = iota
+	sessionModelBackground
+	sessionModelSafeguardExplicit
+)
+
+// newSession opens a session answering with model. When systemPrompt is non-empty and agy advertises _meta.antigravity.systemPrompt.append, it is attached on session/new so agy pins it in the session's system prompt; it must be NeoSwitch's own text, never Claude Code's (see acpAnswerInstructions). Every newSession resolves the connection's background model against agy's advertised catalog once so background and safeguard requests pick an offered fast model without failing or falling back unnecessarily.
+func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, systemPrompt string, kind sessionModelKind) (*acpSession, error) {
 	req := acp.NewSessionRequest{Cwd: a.cwd, McpServers: []acp.McpServer{}}
 	systemPrompted := c.systemPromptAppend && systemPrompt != ""
 	if systemPrompted {
@@ -554,11 +583,25 @@ func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, syst
 	}
 	s := &acpSession{id: session.SessionId, options: session.ConfigOptions, systemPrompted: systemPrompted}
 	offered := modelIDs(session.ConfigOptions)
-	if model != a.model && len(offered) > 0 && !slices.Contains(offered, model) {
-		if !a.backgroundMissing.Swap(true) {
-			acpLogger.Warn("the account's Antigravity plan does not offer the background model; background requests use the main model", "background_model", model, "model", a.model)
+	resolvedBg, _ := c.resolveBackground(offered, a.model, a.backgroundCandidates())
+	switch kind {
+	case sessionModelBackground:
+		if len(offered) > 0 {
+			if resolvedBg != "" {
+				model = resolvedBg
+			} else {
+				model = a.model
+			}
 		}
-		model = a.model
+	case sessionModelSafeguardExplicit:
+		if len(offered) > 0 && !slices.Contains(offered, model) {
+			fallback := a.model
+			if resolvedBg != "" {
+				fallback = resolvedBg
+			}
+			c.warnMissingSafeguardModel(model, offered, fallback)
+			model = fallback
+		}
 	}
 	// agy offers each account the models of its plan. A model outside them fails every request alike, so it is reported as unavailable, which Claude Code shows as it is, rather than as an error worth retrying.
 	if len(offered) > 0 && !slices.Contains(offered, model) {
@@ -573,10 +616,11 @@ func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, syst
 		return nil, a.requestErrorFor(ctx, c, model, "select Antigravity model "+model, err)
 	}
 	s.model = model
-	// The options depend on the model: gemini-3.8-flash offers no xhigh thought level, for one.
+	// The options depend on the model: some models offer no xhigh thought level, for one.
 	if len(selected.ConfigOptions) > 0 {
 		s.options = selected.ConfigOptions
 	}
+	s.defaultLevel = currentConfigValue(s.options, acpThoughtLevel)
 	return s, nil
 }
 
@@ -954,6 +998,16 @@ func offersConfigValue(options []acp.SessionConfigOption, id acp.SessionConfigId
 	return false
 }
 
+// currentConfigValue returns the advertised currentValue of select option id, or "" when absent.
+func currentConfigValue(options []acp.SessionConfigOption, id acp.SessionConfigId) acp.SessionConfigValueId {
+	for _, option := range options {
+		if option.Select != nil && option.Select.Id == id {
+			return option.Select.CurrentValue
+		}
+	}
+	return ""
+}
+
 // modelIDs returns the models a new session offers, in agy's order.
 func modelIDs(options []acp.SessionConfigOption) []string {
 	values := configValues(options, acpModel)
@@ -1021,6 +1075,11 @@ type acpConn struct {
 	// active counts the requests using the connection; a retired one closes when the last of them ends.
 	active  int
 	retired bool
+	// bgResolved, bgModel, bgMissing cache the resolved background model for this agy process/account, resetting cleanly on restart or account switch.
+	bgResolved      bool
+	bgModel         string
+	bgMissing       bool
+	safeguardWarned bool
 	// lastUpdate is when agy last sent a session update for any session, in Unix nanoseconds; zero means never.
 	lastUpdate atomic.Int64
 
@@ -1135,6 +1194,47 @@ func (c *acpConn) unsubscribe(sid acp.SessionId) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.sinks, sid)
+}
+
+// resolveBackground selects the first offered model from candidates (excluding main) once per connection.
+func (c *acpConn) resolveBackground(offered []string, main string, candidates []string) (string, bool) {
+	if len(offered) == 0 || len(candidates) == 0 {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bgResolved {
+		return c.bgModel, c.bgMissing
+	}
+	c.bgResolved = true
+	for _, cand := range candidates {
+		if cand != "" && cand != main && slices.Contains(offered, cand) {
+			c.bgModel = cand
+			return cand, false
+		}
+	}
+	c.bgMissing = true
+	acpLogger.Warn("the account's Antigravity plan does not offer a background model; background requests use the main model", "candidates", strings.Join(candidates, ","), "offered", strings.Join(offered, ","), "model", main)
+	return "", true
+}
+
+func (c *acpConn) resolvedBackground() (resolved bool, model string, missing bool) {
+	if c == nil {
+		return false, "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bgResolved, c.bgModel, c.bgMissing
+}
+
+func (c *acpConn) warnMissingSafeguardModel(model string, offered []string, fallback string) {
+	c.mu.Lock()
+	already := c.safeguardWarned
+	c.safeguardWarned = true
+	c.mu.Unlock()
+	if !already {
+		acpLogger.Warn("the account's Antigravity plan does not offer NEOSWITCH_SAFEGUARD_MODEL; falling back", "safeguard_model", model, "fallback", fallback, "offered", strings.Join(offered, ","))
+	}
 }
 
 // SessionUpdate routes an update to the request that owns the session. It runs on the SDK's single notification goroutine shared by all sessions, so sinks must not block.

@@ -288,13 +288,17 @@ func runFakeACP(mode string) {
 					},
 				})
 			default:
+				modelList := fakeModels
+				if raw := strings.TrimSpace(os.Getenv("FAKE_ACP_MODELS")); raw != "" {
+					modelList = strings.Split(raw, ",")
+				}
 				var choices []any
-				for _, model := range fakeModels {
+				for _, model := range modelList {
 					choices = append(choices, map[string]string{"value": model, "name": model})
 				}
-				options = append(options, map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": fakeModels[0], "options": choices})
+				options = append(options, map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": modelList[0], "options": choices})
 			}
-			if mode == "effort" {
+			if mode == "effort" || mode == "effort-history" {
 				options = append(options, map[string]any{
 					"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "high",
 					"options": []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}},
@@ -461,6 +465,17 @@ func runFakeACP(mode string) {
 					level = "unset"
 				}
 				p.answer = `{"text":"` + level + `"}`
+			case "effort-history":
+				level := levels[p.sid]
+				if level == "" {
+					level = "unset"
+				}
+				if prev := models[p.sid]; prev != "" {
+					models[p.sid] = prev + "," + level
+				} else {
+					models[p.sid] = level
+				}
+				p.answer = `{"text":"` + models[p.sid] + `"}`
 			case "stream":
 				p.answer = streamEnvelope
 			case "tool":

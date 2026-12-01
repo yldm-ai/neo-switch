@@ -11,12 +11,13 @@ import (
 )
 
 // JudgeSafeguard runs a plain-text Auto Mode safety classification prompt in a fresh,
-// ephemeral ACP session using the background model (gemini-3.8-flash by default, or
-// NEOSWITCH_SAFEGUARD_MODEL) at low thought level. It bypasses acp_envelope.go so the
-// classifier outputs its verdict JSON directly without nested JSON escaping, pins system
-// policy in _meta.antigravity.systemPrompt.append when agy advertises it (separating
-// policy from the untrusted prompt under review), neutralizes agy slash commands, never
-// pollutes the idle session pool, and fails closed if agy attempts any tool call.
+// ephemeral ACP session using the resolved background model (gemini-4-hydrogen ->
+// gemini-4-carbon -> gemini-3.8-flash by default, or NEOSWITCH_SAFEGUARD_MODEL) at low
+// thought level. It bypasses acp_envelope.go so the classifier outputs its verdict JSON
+// directly without nested JSON escaping, pins system policy in
+// _meta.antigravity.systemPrompt.append when agy advertises it (separating policy from
+// the untrusted prompt under review), neutralizes agy slash commands, never pollutes the
+// idle session pool, and fails closed if agy attempts any tool call.
 func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt string) (string, error) {
 	if a.unguarded.Load() {
 		return "", unguardedError
@@ -25,17 +26,30 @@ func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt stri
 	if err != nil {
 		return "", err
 	}
-	defer c.release()
+	asyncRelease := false
+	defer func() {
+		if !asyncRelease {
+			c.release()
+		}
+	}()
 
 	systemAppend := ""
 	if c.systemPromptAppend && system != "" {
 		systemAppend = agyCommands.text(system)
 	}
-	s, err := a.newSession(ctx, c, a.safeguardModel(), systemAppend)
+	model, kind := a.safeguardSessionModel(c)
+	s, err := a.newSession(ctx, c, model, systemAppend, kind)
 	if err != nil {
 		return "", err
 	}
-	defer c.closeSessions([]*acpSession{s})
+	// Close the ephemeral session asynchronously so the blocking session/close RPC does not delay returning the verdict.
+	asyncRelease = true
+	defer func() {
+		go func() {
+			c.closeSessions([]*acpSession{s})
+			c.release()
+		}()
+	}()
 
 	var (
 		mu          sync.Mutex
@@ -71,15 +85,26 @@ func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt stri
 	return answer, nil
 }
 
-func (a *AntigravityACP) safeguardModel() string {
+func (a *AntigravityACP) safeguardModel(c *acpConn) string {
+	model, _ := a.safeguardSessionModel(c)
+	return model
+}
+
+func (a *AntigravityACP) safeguardSessionModel(c *acpConn) (string, sessionModelKind) {
 	if custom := strings.TrimSpace(os.Getenv("NEOSWITCH_SAFEGUARD_MODEL")); custom != "" {
-		if strings.EqualFold(custom, "main") {
-			return a.model
+		if strings.EqualFold(custom, "main") || custom == a.model {
+			return a.model, sessionModelMain
 		}
-		return custom
+		return custom, sessionModelSafeguardExplicit
 	}
-	if a.background != "" && !a.backgroundMissing.Load() {
-		return a.background
+	if a.background == "" {
+		return a.model, sessionModelMain
 	}
-	return a.model
+	if resolved, model, missing := c.resolvedBackground(); resolved {
+		if missing || model == "" {
+			return a.model, sessionModelMain
+		}
+		return model, sessionModelBackground
+	}
+	return a.background, sessionModelBackground
 }

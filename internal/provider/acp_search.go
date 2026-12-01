@@ -75,13 +75,24 @@ func (a *AntigravityACP) SearchWeb(ctx context.Context, req translate.Request, o
 	if err != nil {
 		return translate.SearchResult{}, err
 	}
-	defer c.release()
+	asyncRelease := false
+	defer func() {
+		if !asyncRelease {
+			c.release()
+		}
+	}()
 	// The search answers the main thread's WebSearch tool, so the main model runs it.
-	s, err := a.newSession(ctx, c, a.model, "")
+	s, err := a.newSession(ctx, c, a.model, "", sessionModelMain)
 	if err != nil {
 		return translate.SearchResult{}, err
 	}
-	defer c.closeSessions([]*acpSession{s})
+	asyncRelease = true
+	defer func() {
+		go func() {
+			c.closeSessions([]*acpSession{s})
+			c.release()
+		}()
+	}()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

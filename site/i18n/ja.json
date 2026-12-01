@@ -89,7 +89,7 @@
   "websearch_acp": "Google 検索経由で対応",
   "row_automode": "Auto Mode 安全チェック",
   "automode_api": "内蔵フェイルクローズ分類器",
-  "automode_acp": "内蔵分類器（<code>gemini-3.8-flash</code>、Claude 利用枠消費なし）",
+  "automode_acp": "内蔵分類器（<code>gemini-4-hydrogen</code>、Claude 利用枠消費なし）",
   "row_images": "画像",
   "images_acp": "<code>agy</code> が画像入力を提供する場合に対応",
   "effort_api": "Gemini の思考レベルとして送信（<code>thinking.budget_tokens</code> も対応付け）",

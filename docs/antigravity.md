@@ -65,15 +65,15 @@ So `agy` runs under a slim custom agent and a tool guard:
 
 ## Background requests
 
-At the end of every turn Claude Code asks for a prompt suggestion, and it names sessions with short side requests. These requests read the conversation without building on it, so they go to `gemini-3.8-flash` instead of spending the main model's quota. `agy` reports quotas per model.
+At the end of every turn Claude Code asks for a prompt suggestion, and it names sessions with short side requests. These requests read the conversation without building on it, so they go to a faster model (`gemini-4-hydrogen` → `gemini-4-carbon` → `gemini-3.8-flash`, picking the first offered by the account's plan) instead of spending the main model's quota. `agy` reports quotas per group proportionally to token cost.
 
 - **Background model:** prompt suggestions (class `auxiliary`, kind `followup-generation`) and Claude Code's tool-free side queries such as session titles (kind `summary-extraction` without tools).
 - **Main model:** everything that builds on the conversation. That is the main thread, compactions, subagents, workflow agents, memory extraction and WebSearch. The away summary stays on the main model too: it is sent the way memory extraction is, and the two cannot be told apart.
 - **Sessions:** a session is only ever continued with the model that answers it.
-- **Thought levels:** they follow the session's model. `gemini-3.8-flash` offers no `xhigh`, so a request asking for it runs at the model's default.
-- **Fallback:** when the account's plan does not offer the background model, background requests use the main model, and the daemon log says so once.
-- **Setting:** `NEOSWITCH_BACKGROUND_MODEL` chooses another model, or `main` keeps everything on the main model.
-- **Auto Mode safeguards:** when Claude Code requests a `dangerous_tool_use` safeguard verdict for emitted tool calls, NeoSwitch runs an ephemeral, tool-free ACP session on `NEOSWITCH_SAFEGUARD_MODEL` (defaulting to the background model, then the main model) and closes it immediately so it does not take a slot in the idle session pool.
+- **Thought levels:** background requests are capped at `low` thinking (fast models such as `gemini-4-hydrogen` also offer `xhigh`, which prompt suggestions and titles do not need). Main-thread requests follow Claude Code's effort setting, skipping any level the session's model does not offer. Intermediate multi-prompt history-replay chunks (which only ask for `"ok"`) run at `low` thinking before restoring the requested level for the final answer.
+- **Fallback:** when the account's plan offers none of the default background candidates, background requests use the main model, and the daemon log says so once per `agy` connection (resetting if you switch Google accounts).
+- **Setting:** `NEOSWITCH_BACKGROUND_MODEL` chooses a specific model (no fallback ladder), or `main` keeps everything on the main model.
+- **Auto Mode safeguards:** when Claude Code requests a `dangerous_tool_use` safeguard verdict for emitted tool calls, NeoSwitch runs an ephemeral, tool-free ACP session on `NEOSWITCH_SAFEGUARD_MODEL` (defaulting to the resolved background model, then the main model) at `low` thinking and closes it asynchronously so it neither blocks returning the verdict nor takes a slot in the idle session pool.
 
 ## Web search
 
@@ -95,14 +95,14 @@ One `agy acp` process serves the daemon. `agy` runs sessions concurrently, so su
 
 How sessions carry the conversation:
 
-- **After an answer:** the ACP session stays open for up to 30 minutes, up to 16 sessions per `agy`, filed under the conversation it holds.
+- **After an answer:** the ACP session stays open for up to 30 minutes, up to 32 sessions per `agy`, filed under the conversation it holds.
 - **Next request of the same conversation:** it sends only the new message, plus the system instructions or tool definitions when they changed. The session keeps the rest, up to `agy`'s context window of about a million tokens. System instructions usually grow only at the end: Claude Code inserts mid-conversation system messages (a background task finishing, a hook's added context, the date changing), and NeoSwitch appends them to the system instructions in order. When the new instructions extend the ones the session read, only the added text is sent, marked as added to the earlier ones; any other change, and any change to the tool definitions, sends the whole text as a replacement.
 - **Any other request:** a new session reads the whole conversation, in several prompts when it is long. Examples are a subagent, a compaction, a conversation that was edited or rewound, and the first request after the daemon or `agy` restarted, or after a newer NeoSwitch took the daemon over (design-session-routing.md, "Updates"). Every prompt but the last asks the model only to reply "ok". The daemon log records each conversation sent this way.
 - **Who owns a session:** `agy` cannot fork a session, yet at the end of every turn Claude Code sends background requests that carry the conversation's whole history. Examples are a prompt suggestion, memory extraction, an away summary and `auto_dream`. Claude Code's hint headers say who sent each request, and sessions belong to their sender:
   - **The main thread** continues only its own session, so its next message never reads the conversation again.
   - **A compaction** continues the main thread's session, so the summary reads the whole conversation for the price of one instruction. That session is closed afterwards.
   - **Each subagent, workflow agent and kind of background request** keeps a session of its own. A background session reads only what the main thread did since its last run, with a note to disregard its previous background exchange.
-  - **Closing order:** past 16 idle sessions, sessions of main threads are closed last.
+  - **Closing order:** past 32 idle sessions, sessions of main threads are closed last.
   - **Older Claude Code:** without the headers, any request may continue a session holding its conversation, so a background request can take the main thread's session.
 - **Matching a conversation:** a tool call is matched by its ID and name, not its input, because Claude Code sends back the input as its tool read it. Its Edit tool adds `"replace_all": false`, for one; matching on the input lost the session, and read the whole conversation again, after every edit.
 - **Not reused:** a session whose answer Claude Code did not receive, that answered with something other than exactly one JSON object, had duplicate calls dropped from `tool_uses`, or had to write a tool call again.

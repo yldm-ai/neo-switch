@@ -55,17 +55,18 @@ Gemini 3+ attaches a `thoughtSignature` to function calls and rejects a later re
 
 ## Streaming
 
-`stream: true` relays Gemini's SSE stream as it arrives. NeoSwitch waits for the first Gemini chunk before writing anything, so failures before generation starts keep a real HTTP status. Event order:
+`stream: true` relays Gemini's SSE stream as it arrives. NeoSwitch waits for the first Gemini chunk (up to 155 s, past `agy`'s ~2m20s internal 429 retry) before writing anything, so fast and upfront failures keep a real HTTP status (and `x-should-retry: false` on retried 429s). If a long reasoning, multi-prompt replay, or buffered tool-call turn stays silent past 155 s, NeoSwitch opens HTTP `200 text/event-stream` and sends SSE `ping` keepalives every 15 s (both before `message_start` and across any mid-stream pauses) so Claude Code's 5-minute connection idle timer does not drop live turns. Event order:
 
 ```text
+ping*              (only when waiting > 155 s before the first chunk)
 message_start
 ping
-(content_block_start content_block_delta+ content_block_stop)*
+(content_block_start content_block_delta+ content_block_stop | ping)*
 message_delta
 message_stop
 ```
 
-Consecutive text chunks share one text block. Gemini delivers each function call whole (argument streaming is not requested), so a `tool_use` block is emitted as start, a single complete `input_json_delta`, stop. A failure after streaming started ends the stream with an Anthropic `error` event and no `message_stop`.
+Consecutive text chunks share one text block. Gemini delivers each function call whole (argument streaming is not requested), so a `tool_use` block is emitted as start, a single complete `input_json_delta`, stop. A failure after the SSE stream opened ends the stream with an Anthropic `error` event and no `message_stop`.
 
 ## Token counting
 

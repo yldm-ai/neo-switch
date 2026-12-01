@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -329,5 +330,156 @@ func TestNoOwnFailureLooksLikeAClaudeLoginProblem(t *testing.T) {
 	rec := post(t, NewHandler(Config{Token: "secret"}), "/v1/messages", textRequest)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("no backend: %d", rec.Code)
+	}
+}
+
+type slowStreamBackend struct {
+	stream func(ctx context.Context, req translate.Request) iter.Seq2[*genai.GenerateContentResponse, error]
+}
+
+func (b slowStreamBackend) Generate(context.Context, translate.Request) (*genai.GenerateContentResponse, error) {
+	return nil, errors.New("unused")
+}
+func (b slowStreamBackend) Stream(ctx context.Context, req translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
+	return b.stream(ctx, req)
+}
+func (b slowStreamBackend) CountTokens(context.Context, translate.Request) (int, error) {
+	return 0, nil
+}
+
+func withFastKeepalive(t *testing.T, delay, interval time.Duration) {
+	t.Helper()
+	oldDelay, oldInterval := streamKeepaliveDelay, streamPingInterval
+	streamKeepaliveDelay, streamPingInterval = delay, interval
+	t.Cleanup(func() {
+		streamKeepaliveDelay, streamPingInterval = oldDelay, oldInterval
+	})
+}
+
+func TestStreamPreFirstChunkKeepaliveEmitsPingThenMessageStart(t *testing.T) {
+	withFastKeepalive(t, 20*time.Millisecond, 15*time.Millisecond)
+	backend := slowStreamBackend{stream: func(ctx context.Context, _ translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			select {
+			case <-time.After(60 * time.Millisecond):
+			case <-ctx.Done():
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{Content: genai.NewContentFromText("hi", genai.RoleModel), FinishReason: genai.FinishReasonStop}},
+			}, nil)
+		}
+	}}
+	rec := post(t, NewHandler(Config{Token: "secret", Backend: backend}), "/v1/messages", streamRequest)
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("%d %v", rec.Code, rec.Header())
+	}
+	events := parseSSE(t, rec.Body.String())
+	if len(events) == 0 || events[0].name != "ping" {
+		t.Fatalf("expected pre-message_start ping first, got %s", names(events))
+	}
+	if !strings.Contains(names(events), "ping,message_start,ping,content_block_start,content_block_delta,content_block_stop,message_delta,message_stop") {
+		t.Fatalf("unexpected event sequence: %s", names(events))
+	}
+}
+
+func TestStreamErrorAndEmptyAfterKeepaliveBecomeSSEErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status string
+	}{
+		{"error", &translate.RateLimitError{Message: "slow down", Retried: true}, "rate_limit_error"},
+		{"empty", nil, "api_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastKeepalive(t, 15*time.Millisecond, 10*time.Millisecond)
+			backend := slowStreamBackend{stream: func(ctx context.Context, _ translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
+				return func(yield func(*genai.GenerateContentResponse, error) bool) {
+					select {
+					case <-time.After(45 * time.Millisecond):
+					case <-ctx.Done():
+						return
+					}
+					if tc.err != nil {
+						yield(nil, tc.err)
+					}
+				}
+			}}
+			rec := post(t, NewHandler(Config{Token: "secret", Backend: backend}), "/v1/messages", streamRequest)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 after keepalive opened stream", rec.Code)
+			}
+			events := parseSSE(t, rec.Body.String())
+			last := events[len(events)-1]
+			if last.name != "error" || last.data["error"].(map[string]any)["type"] != tc.status {
+				t.Fatalf("events = %s last = %v", names(events), last.data)
+			}
+		})
+	}
+}
+
+func TestStreamMidStreamPauseEmitsKeepalivePings(t *testing.T) {
+	withFastKeepalive(t, time.Minute, 15*time.Millisecond)
+	backend := slowStreamBackend{stream: func(ctx context.Context, _ translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			if !yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{Content: genai.NewContentFromText("part1", genai.RoleModel)}},
+			}, nil) {
+				return
+			}
+			select {
+			case <-time.After(55 * time.Millisecond):
+			case <-ctx.Done():
+				return
+			}
+			yield(&genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{Content: genai.NewContentFromText("part2", genai.RoleModel), FinishReason: genai.FinishReasonStop}},
+			}, nil)
+		}
+	}}
+	rec := post(t, NewHandler(Config{Token: "secret", Backend: backend}), "/v1/messages", streamRequest)
+	events := parseSSE(t, rec.Body.String())
+	pings := 0
+	for _, ev := range events {
+		if ev.name == "ping" {
+			pings++
+		}
+	}
+	// 1 initial ping from start() + at least 2 mid-stream keepalive pings during the 55ms pause.
+	if pings < 3 {
+		t.Fatalf("expected >=3 pings (initial + mid-stream), got %d in %s", pings, names(events))
+	}
+}
+
+func TestStreamClientCancelUnblocksAndCancelsUpstream(t *testing.T) {
+	withFastKeepalive(t, 15*time.Millisecond, 10*time.Millisecond)
+	canceled := make(chan struct{})
+	backend := slowStreamBackend{stream: func(ctx context.Context, _ translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
+		return func(yield func(*genai.GenerateContentResponse, error) bool) {
+			<-ctx.Done()
+			close(canceled)
+		}
+	}}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(streamRequest)).WithContext(reqCtx)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		NewHandler(Config{Token: "secret", Backend: backend}).ServeHTTP(rec, req)
+	}()
+	time.Sleep(35 * time.Millisecond)
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream stream context was not cancelled")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("streamMessage did not exit after client cancel")
 	}
 }

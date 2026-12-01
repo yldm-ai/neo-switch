@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -21,6 +22,19 @@ import (
 
 // upstreamTimeout bounds one Gemini call. It matches Claude Code's default API timeout (10 minutes): long agent turns that write large files legitimately run for several minutes.
 const upstreamTimeout = 10 * time.Minute
+
+var (
+	// streamKeepaliveDelay is how long streamMessage waits before opening the SSE stream with a ping when no chunk has arrived yet.
+	// It stays past agy's ~2m20s internal 429 retry so upfront errors keep real HTTP status codes (and x-should-retry: false),
+	// while still arriving well before Claude Code/Bun's 5-minute (300s) connection idle timeout and 180s first-byte windows.
+	streamKeepaliveDelay = 155 * time.Second
+	// streamPingInterval is the cadence of SSE keepalive pings while waiting for the next chunk on an open stream.
+	// At 15s it clears Claude Code's 20s stalled indicator while staying under its 30-ping watchdog cap across the 10-minute upstreamTimeout.
+	streamPingInterval = 15 * time.Second
+	// slowCancelLogThreshold bounds when a client-cancelled request is logged so quick user interrupts stay quiet while long timeouts surface in daemon.log.
+	slowCancelLogThreshold = 30 * time.Second
+	serverLogger           = slog.New(slog.NewTextHandler(os.Stderr, nil))
+)
 
 type Backend interface {
 	Generate(context.Context, translate.Request) (*genai.GenerateContentResponse, error)
@@ -124,8 +138,10 @@ func NewHandler(config Config) http.Handler {
 			streamMessage(ctx, r.Context(), w, config.Backend, translated, request)
 			return
 		}
+		started := time.Now()
 		result, err := config.Backend.Generate(ctx, translated)
 		if err != nil {
+			logSlowAbort(r.Context(), ctx, started, translated.Origin, false, 0)
 			writeUpstreamError(w, err)
 			return
 		}
@@ -301,37 +317,165 @@ func requestLogger(next http.Handler) http.Handler {
 
 // ---- streaming ----
 
-// streamMessage relays Gemini's server-sent stream as Anthropic SSE. Nothing is written until the first Gemini chunk arrives, so a request that fails up front still gets a real HTTP status Claude Code can retry on; failures after that point are reported with an SSE error event, as Anthropic does.
+type streamItem struct {
+	resp *genai.GenerateContentResponse
+	err  error
+	ok   bool
+}
+
+func logSlowAbort(reqCtx, ctx context.Context, started time.Time, origin translate.Origin, streamOpened bool, chunks int) {
+	elapsed := time.Since(started)
+	switch {
+	case reqCtx != nil && errors.Is(reqCtx.Err(), context.Canceled) && elapsed >= slowCancelLogThreshold:
+		serverLogger.Warn("client cancelled request", "elapsed", elapsed.Round(time.Millisecond), "stream_opened", streamOpened, "chunks", chunks, "class", origin.Class, "kind", origin.Kind)
+	case ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+		serverLogger.Warn("request timed out waiting for upstream", "elapsed", elapsed.Round(time.Millisecond), "stream_opened", streamOpened, "chunks", chunks, "class", origin.Class, "kind", origin.Kind)
+	}
+}
+
+// streamMessage relays Gemini's server-sent stream as Anthropic SSE. Nothing is written until the first Gemini chunk arrives or streamKeepaliveDelay elapses, so fast failures (and agy's ~2m20s 429 retry) keep a real HTTP status Claude Code can react to; once the SSE stream is open, periodic ping events keep the connection alive across long thinking or buffered tool-call turns, and failures are reported with an SSE error event, as Anthropic does.
 func streamMessage(ctx, reqCtx context.Context, w http.ResponseWriter, backend Backend, req translate.Request, request anthropic.MessagesRequest) {
-	next, stop := iter.Pull2(backend.Stream(ctx, req))
-	defer stop()
-	first, err, ok := next()
-	if !ok {
-		writeUpstreamError(w, &translate.UpstreamError{Reason: "upstream returned an empty stream"})
-		return
-	}
-	if err != nil {
-		writeUpstreamError(w, err)
-		return
-	}
+	started := time.Now()
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	reqCh := make(chan struct{})
+	resCh := make(chan streamItem)
+	go func() {
+		next, stop := iter.Pull2(backend.Stream(streamCtx, req))
+		defer stop()
+		for range reqCh {
+			resp, err, ok := next()
+			select {
+			case resCh <- streamItem{resp: resp, err: err, ok: ok}:
+			case <-streamCtx.Done():
+				return
+			}
+			if !ok || err != nil {
+				return
+			}
+		}
+	}()
+	// LIFO: streamCancel unblocks next()/resCh before close(reqCh) exits the pull loop.
+	defer close(reqCh)
+	defer streamCancel()
+
 	s := &sseWriter{w: w, model: request.Model, reqCtx: reqCtx, backend: backend, request: request, includeThoughts: req.IncludeThoughts}
 	s.flusher, _ = w.(http.Flusher)
-	s.start(first)
-	if !s.chunk(first) {
+
+	var (
+		delayTimer *time.Timer
+		delayCh    <-chan time.Time
+		pingTicker *time.Ticker
+		pingCh     <-chan time.Time
+	)
+	defer func() {
+		if delayTimer != nil {
+			delayTimer.Stop()
+		}
+		if pingTicker != nil {
+			pingTicker.Stop()
+		}
+	}()
+	startPings := func() {
+		if pingTicker != nil || streamPingInterval <= 0 {
+			return
+		}
+		pingTicker = time.NewTicker(streamPingInterval)
+		pingCh = pingTicker.C
+	}
+	if streamKeepaliveDelay > 0 {
+		delayTimer = time.NewTimer(streamKeepaliveDelay)
+		delayCh = delayTimer.C
+	}
+
+	pull := func() (streamItem, bool) {
+		select {
+		case reqCh <- struct{}{}:
+		case <-ctx.Done():
+			return streamItem{err: ctx.Err()}, true
+		}
+		for {
+			select {
+			case item := <-resCh:
+				if pingTicker != nil && streamPingInterval > 0 {
+					pingTicker.Reset(streamPingInterval)
+				}
+				return item, true
+			case <-delayCh:
+				delayCh = nil
+				if !s.opened {
+					s.open()
+					s.event("ping", map[string]any{"type": "ping"})
+					startPings()
+					if s.broken {
+						return streamItem{}, false
+					}
+				}
+			case <-pingCh:
+				s.event("ping", map[string]any{"type": "ping"})
+				if s.broken {
+					return streamItem{}, false
+				}
+			case <-ctx.Done():
+				return streamItem{err: ctx.Err()}, true
+			}
+		}
+	}
+
+	first, active := pull()
+	if delayTimer != nil {
+		delayTimer.Stop()
+		delayCh = nil
+	}
+	if !active {
+		logSlowAbort(reqCtx, ctx, started, req.Origin, s.opened, s.chunks)
 		return
 	}
+	if first.err != nil {
+		logSlowAbort(reqCtx, ctx, started, req.Origin, s.opened, s.chunks)
+		if s.opened {
+			s.fail(first.err)
+		} else {
+			writeUpstreamError(w, first.err)
+		}
+		return
+	}
+	if !first.ok {
+		err := &translate.UpstreamError{Reason: "upstream returned an empty stream"}
+		if s.opened {
+			s.fail(err)
+		} else {
+			writeUpstreamError(w, err)
+		}
+		return
+	}
+	s.start(first.resp)
+	startPings()
+	if s.broken || !s.chunk(first.resp) {
+		return
+	}
+	s.chunks++
 	for {
-		resp, err, ok := next()
-		if !ok {
+		item, active := pull()
+		if !active {
+			logSlowAbort(reqCtx, ctx, started, req.Origin, s.opened, s.chunks)
+			return
+		}
+		if item.err != nil {
+			logSlowAbort(reqCtx, ctx, started, req.Origin, s.opened, s.chunks)
+			s.fail(item.err)
+			return
+		}
+		if !item.ok {
 			break
 		}
-		if err != nil {
-			s.fail(err)
+		if !s.chunk(item.resp) || s.broken {
 			return
 		}
-		if !s.chunk(resp) {
-			return
-		}
+		s.chunks++
+	}
+	if pingTicker != nil {
+		pingTicker.Stop()
+		pingCh = nil
 	}
 	s.finish()
 }
@@ -345,6 +489,9 @@ type sseWriter struct {
 	request         anthropic.MessagesRequest
 	toolUses        []safeguardTool
 	includeThoughts bool
+	opened          bool
+	broken          bool
+	chunks          int
 	index           int
 	thinkingOpen    bool
 	textOpen        bool
@@ -354,11 +501,20 @@ type sseWriter struct {
 	usage           anthropic.Usage
 }
 
-func (s *sseWriter) start(first *genai.GenerateContentResponse) {
+func (s *sseWriter) open() {
+	if s.opened {
+		return
+	}
 	h := s.w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
 	h.Set("Connection", "keep-alive")
+	s.w.WriteHeader(http.StatusOK)
+	s.opened = true
+}
+
+func (s *sseWriter) start(first *genai.GenerateContentResponse) {
+	s.open()
 	s.usage = translate.Usage(first.UsageMetadata)
 	s.event("message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": translate.NewMessageID(), "type": "message", "role": "assistant", "model": s.model,
@@ -473,8 +629,14 @@ func (s *sseWriter) fail(err error) {
 }
 
 func (s *sseWriter) event(name string, value any) {
+	if s.broken {
+		return
+	}
 	data, _ := json.Marshal(value)
-	_, _ = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, data)
+	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, data); err != nil {
+		s.broken = true
+		return
+	}
 	if s.flusher != nil {
 		s.flusher.Flush()
 	}

@@ -89,7 +89,7 @@
   "websearch_acp": "Über Google-Suche unterstützt",
   "row_automode": "Auto-Mode-Sicherheitsprüfung",
   "automode_api": "Eingebauter Fail-Closed-Klassifikator",
-  "automode_acp": "Eingebauter Klassifikator (<code>gemini-3.8-flash</code>, kein Claude-Verbrauch)",
+  "automode_acp": "Eingebauter Klassifikator (<code>gemini-4-hydrogen</code>, kein Claude-Verbrauch)",
   "row_images": "Bilder",
   "images_acp": "Wenn <code>agy</code> Bildeingabe anbietet",
   "effort_api": "Als Gemini-Thinking-Stufe gesendet (bildet auch <code>thinking.budget_tokens</code> ab)",
