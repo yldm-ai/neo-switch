@@ -79,19 +79,100 @@ func TestSessionsAreNotContinuedAcrossModels(t *testing.T) {
 	}
 }
 
-// The thought levels a session offers depend on its model; a level the background model lacks is skipped, not sent.
+// Background requests cap thinking to low so fast models that also offer xhigh (such as gemini-4-hydrogen) do not spend xhigh reasoning on prompt suggestions, while main-thread requests skip levels their model lacks.
 func TestThoughtLevelFollowsTheSessionsModel(t *testing.T) {
 	a := newFakeACP(t, "model")
 	a.background = "gemini-a-flash"
 	req := originRequest("suggest", translate.Origin{Session: "s", Class: "auxiliary", Kind: "followup-generation"}, true)
 	req.ThinkingLevel = genai.ThinkingLevelHigh
-	if got := askModel(t, a, req); got.model != "gemini-a-flash" || got.level != "unset" {
-		t.Fatalf("got %+v; the flash model offers no high level", got)
+	if got := askModel(t, a, req); got.model != "gemini-a-flash" || got.level != "low" {
+		t.Fatalf("got %+v; background request should cap thought level to low", got)
 	}
 	main := originRequest("main", translate.Origin{Session: "s", Class: "main", Kind: "main"}, true)
 	main.ThinkingLevel = genai.ThinkingLevelHigh
 	if got := askModel(t, a, main); got.level != "high" {
 		t.Fatalf("main thread level %+v", got)
+	}
+	mainXHigh := originRequest("main-xhigh", translate.Origin{Session: "s", Class: "main", Kind: "main"}, true)
+	mainXHigh.ThinkingLevel = genai.ThinkingLevel("XHIGH")
+	if got := askModel(t, a, mainXHigh); got.level != "unset" {
+		t.Fatalf("main thread unavailable xhigh level = %+v, want unset", got)
+	}
+}
+
+func TestBackgroundModelFallbackLadderAndSessionReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offered string
+		want    string
+	}{
+		{"current agy picks hydrogen", DefaultModel + ",gemini-4-carbon,gemini-4-hydrogen", "gemini-4-hydrogen"},
+		{"carbon fallback", DefaultModel + ",gemini-4-carbon", "gemini-4-carbon"},
+		{"older agy picks 3.8-flash", DefaultModel + ",gemini-3.8-flash", "gemini-3.8-flash"},
+		{"main only falls back", DefaultModel, DefaultModel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FAKE_ACP_MODELS", tc.offered)
+			a := newFakeACP(t, "model")
+			a.background = DefaultBackgroundModel
+			origin := translate.Origin{Session: "s", Class: "auxiliary", Kind: "followup-generation"}
+			req1 := originRequest("first", origin, true)
+			resp1, err := a.Generate(context.Background(), req1)
+			if err != nil {
+				t.Fatalf("turn 1: %v", err)
+			}
+			var m1 modelAnswer
+			if _, err := fmt.Sscanf(generatedText(t, resp1), "%s %s %s", &m1.session, &m1.model, &m1.level); err != nil {
+				t.Fatalf("turn 1 answer %q", generatedText(t, resp1))
+			}
+			if m1.model != tc.want {
+				t.Fatalf("turn 1 model = %s, want %s", m1.model, tc.want)
+			}
+			// Second turn must reuse the same ACP session with the resolved model.
+			req2 := continueWith(req1, generatedText(t, resp1), "second")
+			req2.Origin = origin
+			m2 := askModel(t, a, req2)
+			if m2.model != tc.want || m2.session != m1.session {
+				t.Fatalf("turn 2 = %+v, want same session %s and model %s", m2, m1.session, tc.want)
+			}
+		})
+	}
+}
+
+func TestBackgroundResolutionResetsAcrossConnections(t *testing.T) {
+	a := &AntigravityACP{model: DefaultModel, background: DefaultBackgroundModel}
+	req := originRequest("suggest", translate.Origin{Session: "s", Class: "auxiliary", Kind: "followup-generation"}, true)
+	c1 := &acpConn{}
+	c1.resolveBackground([]string{DefaultModel}, DefaultModel, a.backgroundCandidates())
+	if got := a.modelFor(c1, req); got != DefaultModel {
+		t.Fatalf("conn 1 modelFor = %s, want %s", got, DefaultModel)
+	}
+	c2 := &acpConn{}
+	c2.resolveBackground([]string{DefaultModel, "gemini-4-hydrogen"}, DefaultModel, a.backgroundCandidates())
+	if got := a.modelFor(c2, req); got != "gemini-4-hydrogen" {
+		t.Fatalf("conn 2 modelFor = %s, want gemini-4-hydrogen", got)
+	}
+}
+
+func TestMultiPromptReplayUsesLowThinkingForIntermediateChunks(t *testing.T) {
+	a := newFakeACP(t, "effort-history")
+	big := strings.Repeat("a", acpPromptBudget/2+10_000)
+	req := translate.Request{
+		Contents: []*genai.Content{
+			genai.NewContentFromText(big, genai.RoleUser),
+			genai.NewContentFromText("ok", genai.RoleModel),
+			genai.NewContentFromText(big, genai.RoleUser),
+		},
+		ThinkingLevel: genai.ThinkingLevelHigh,
+		Origin:        translate.Origin{Session: "s", Class: "main", Kind: "main"},
+	}
+	resp, err := a.Generate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	got := generatedText(t, resp)
+	if !strings.HasPrefix(got, "low,") || !strings.HasSuffix(got, ",high") {
+		t.Fatalf("replay thought levels = %q, want low,... then high", got)
 	}
 }
 

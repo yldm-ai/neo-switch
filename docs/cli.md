@@ -146,9 +146,9 @@ Run `neoswitch off` in each project you enabled before removing NeoSwitch. To re
 | `GEMINI_API_KEY` | Gemini Developer API key |
 | `GOOGLE_GENAI_USE_VERTEXAI=true` with `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` | Use Vertex AI with Application Default Credentials instead |
 | `GEMINI_MODEL` | Backend model (default: `gemini-4-neon`) |
-| `NEOSWITCH_BACKGROUND_MODEL` | Antigravity route only. The model for Claude Code's prompt suggestions and session titles, which read the conversation without building on it (default: `gemini-3.8-flash`). `main` keeps them on `GEMINI_MODEL`. Without this variable, a `GEMINI_MODEL` other than the default keeps them on that model too. A model the account's plan does not offer falls back to `GEMINI_MODEL` ([antigravity.md](antigravity.md#background-requests)) |
+| `NEOSWITCH_BACKGROUND_MODEL` | Antigravity route only. The model for Claude Code's prompt suggestions and session titles, which read the conversation without building on it (default: first offered of `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`). `main` keeps them on `GEMINI_MODEL`. Without this variable, a `GEMINI_MODEL` other than the default keeps them on that model too. A model the account's plan does not offer falls back to `GEMINI_MODEL` ([antigravity.md](antigravity.md#background-requests)) |
 | `NEOSWITCH_SAFEGUARD` | Set to `off`, `0`, `false` or `no` to disable NeoSwitch's built-in Auto Mode safety classifier (`safeguard_results`) |
-| `NEOSWITCH_SAFEGUARD_MODEL` | Antigravity route only. The model for Auto Mode safety classification (default: `NEOSWITCH_BACKGROUND_MODEL` / `gemini-3.8-flash`, falling back to `GEMINI_MODEL`) |
+| `NEOSWITCH_SAFEGUARD_MODEL` | Antigravity route only. The model for Auto Mode safety classification (default: `NEOSWITCH_BACKGROUND_MODEL` or first offered of `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`, falling back to `GEMINI_MODEL`) |
 | `NEOSWITCH_SHOW_THINKING` | Show the model's reasoning as Claude Code thinking blocks: `off` (default), `on` (also `1`, `true`, `yes`, `auto`; not when the request disables thinking) or `always` |
 | `GEMINI_BASE_URL` | Gemini API base URL |
 | `OPENAI_API_KEY` | OpenAI API key (experimental `openai` backend) |

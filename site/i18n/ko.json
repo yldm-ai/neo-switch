@@ -89,7 +89,7 @@
   "websearch_acp": "Google 검색으로 지원",
   "row_automode": "Auto Mode 안전 검사",
   "automode_api": "내장 fail-closed 분류기",
-  "automode_acp": "내장 분류기(<code>gemini-3.8-flash</code>, Claude 사용량 0)",
+  "automode_acp": "내장 분류기(<code>gemini-4-hydrogen</code>, Claude 사용량 0)",
   "row_images": "이미지",
   "images_acp": "<code>agy</code>가 이미지 입력을 제공할 때 지원",
   "effort_api": "Gemini 사고 수준으로 전송(<code>thinking.budget_tokens</code>도 매핑)",

@@ -16,35 +16,65 @@ import (
 //   - A session title and Claude Code's other tool-free side queries are kind summary-extraction without tools.
 //   - Memory extraction and the away summary are summary-extraction too, but forked with the main thread's tools. The two cannot be told apart, so both keep the main model.
 
-// DefaultBackgroundModel answers background requests unless NEOSWITCH_BACKGROUND_MODEL names another model.
-const DefaultBackgroundModel = "gemini-3.8-flash"
+// DefaultBackgroundModel is the preferred model for background requests and Auto Mode safeguards unless NEOSWITCH_BACKGROUND_MODEL names another model.
+const DefaultBackgroundModel = "gemini-4-hydrogen"
 
-// backgroundModel returns the model for background requests, or "" when they use the main model:
+// defaultBackgroundModels is the preference order resolved against agy's advertised model catalog when NEOSWITCH_BACKGROUND_MODEL is unset.
+// Gemini 4 Hydrogen is the fast tier on current agy (1.5.21+); Carbon is the mid-tier fallback; Gemini 3.8 Flash preserves older agy/plans.
+var defaultBackgroundModels = []string{DefaultBackgroundModel, "gemini-4-carbon", "gemini-3.8-flash"}
+
+// backgroundModel returns the configured background model, or "" when background requests stay on the main model:
 //   - NEOSWITCH_BACKGROUND_MODEL=main keeps them on the main model.
-//   - A NEOSWITCH_BACKGROUND_MODEL naming a model selects it.
-//   - Without the variable, DefaultBackgroundModel answers them, unless GEMINI_MODEL chose a main model other than the default: that choice is the user's, and might already be the cheaper one.
+//   - A NEOSWITCH_BACKGROUND_MODEL naming a model selects that model explicitly.
+//   - Without the variable, DefaultBackgroundModel selects the default fallback ladder, unless GEMINI_MODEL chose a main model other than the default: that choice is the user's, and might already be the cheaper one.
 func backgroundModel(main string) string {
+	model, _ := backgroundModelConfig(main)
+	return model
+}
+
+func backgroundModelConfig(main string) (string, bool) {
 	background, set := os.LookupEnv("NEOSWITCH_BACKGROUND_MODEL")
 	background = strings.TrimSpace(background)
 	switch {
 	case strings.EqualFold(background, "main"):
-		return ""
+		return "", false
 	case set && background != "":
+		if background == main {
+			return "", false
+		}
+		return background, true
 	case main != DefaultModel:
-		return ""
+		return "", false
 	default:
-		background = DefaultBackgroundModel
+		if DefaultBackgroundModel == main {
+			return "", false
+		}
+		return DefaultBackgroundModel, false
 	}
-	if background == main {
-		return ""
-	}
-	return background
 }
 
-// modelFor returns the model that answers the request.
-func (a *AntigravityACP) modelFor(req translate.Request) string {
-	if a.background == "" || a.backgroundMissing.Load() || !backgroundRequest(req) {
+// backgroundCandidates returns the ordered models to look for in agy's advertised catalog.
+// An explicit override tries only that model; the default setting walks defaultBackgroundModels.
+func (a *AntigravityACP) backgroundCandidates() []string {
+	if a.background == "" {
+		return nil
+	}
+	if !a.backgroundExplicit && a.background == DefaultBackgroundModel {
+		return defaultBackgroundModels
+	}
+	return []string{a.background}
+}
+
+// modelFor returns the model that answers the request on c.
+func (a *AntigravityACP) modelFor(c *acpConn, req translate.Request) string {
+	if a.background == "" || !backgroundRequest(req) {
 		return a.model
+	}
+	if resolved, model, missing := c.resolvedBackground(); resolved {
+		if missing || model == "" {
+			return a.model
+		}
+		return model
 	}
 	return a.background
 }

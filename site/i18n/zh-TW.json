@@ -89,7 +89,7 @@
   "websearch_acp": "支援（透過 Google 搜尋）",
   "row_automode": "Auto Mode 安全審查",
   "automode_api": "內建 fail-closed 分類器",
-  "automode_acp": "內建分類器（<code>gemini-3.8-flash</code>，零 Claude 用量）",
+  "automode_acp": "內建分類器（<code>gemini-4-hydrogen</code>，零 Claude 用量）",
   "row_images": "圖片",
   "images_acp": "<code>agy</code> 提供圖片輸入時支援",
   "effort_api": "對應為 Gemini 思考層級（同時支援 <code>thinking.budget_tokens</code>）",

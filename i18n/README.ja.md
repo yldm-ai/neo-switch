@@ -15,7 +15,7 @@ NeoSwitch を使うと、Claude Code の設定・コネクタ・権限・ほか�
 - **セッション単位で切り替え、その場で戻せる。** `/neoswitch:on` と `/neoswitch:off` は現在のセッションの次のメッセージからだけ効きます。同じプロジェクトのほかのウィンドウや新しいセッションは Claude のままで、最後に切り替えたセッションを閉じるとプロジェクト設定も自動で取り除かれます。
 - **Claude Code の機能がそのまま動く。** `ANTHROPIC_AUTH_TOKEN` を書き込まないため `claude.ai` コネクタがそのまま使え、Antigravity では組み込み `WebSearch` が Google 検索で動作します。Auto Mode もフェイルクローズの安全分類器でそのまま動き（再起動不要・Claude の利用枠消費なし）、`/effort` や任意の思考ブロック（`NEOSWITCH_SHOW_THINKING`）も Gemini に対応します。
 - **モデル呼び出し不要の高速コマンドとクォータ表示。** Claude Code 2.1.326 以降では `/neoswitch:login`・`/neoswitch:on`・`/neoswitch:off`・`/neoswitch:status` がモデルターンを使わず即座に回答し、プロンプト下に実際の回答モデル行を表示します。`/neoswitch:status` はクォータを消費せずに 5 時間・週間の Antigravity 利用状況バーとリセット時刻を表示します（`-v` で全クォータグループと残クレジットも表示）。
-- **長い実戦セッション向け設計。** ACP セッション再利用とチャンク分割で `agy` の 192 KB 切り捨てを回避し、スリムなカスタムエージェントで `agy` のプロンプト負荷を約 14k から 1k トークン未満に削減します。並列ツール呼び出しの JSON エスケープ修復や、プロンプト候補・セッションタイトルの `gemini-3.8-flash` への振り分けで Gemini 4 Neon のクォータを節約します。
+- **長い実戦セッション向け設計。** ACP セッション再利用とチャンク分割で `agy` の 192 KB 切り捨てを回避し、スリムなカスタムエージェントで `agy` のプロンプト負荷を約 14k から 1k トークン未満に削減します。SSE キープアライブ ping で数分に及ぶワークフローターンを保護し、並列ツール呼び出しの JSON エスケープ修復や、プロンプト候補・セッションタイトルの `gemini-4-hydrogen`（フォールバック: `gemini-4-carbon` / `gemini-3.8-flash`）への振り分けで Gemini 4 Neon のクォータを節約します。
 - **ローカル完結・隔離・元に戻せる。** 通信は署名後に CA 秘密鍵を破棄するローカル TLS のみで、NeoSwitch は Google OAuth トークンを一切読み取り・保存・再生しません。`agy` は隔離ワークスペースで動き、独自のファイル・シェルツールはスリムエージェントと検証付き `PreToolUse` フックで二重に遮断されます。オフにするとご自身の `NODE_EXTRA_CA_CERTS` や `ANTHROPIC_CUSTOM_HEADERS` も元に戻ります。
 - **SSH 対応と無停止アップデート。** `/neoswitch:login` はブラウザー認証と同時にリモート・SSH 向けのリンク＋コード方式にも対応します。プラグイン更新時は開いているウィンドウを閉じずに新しいデーモンへ自動でポートを引き継ぎ、ビルドやダウンロードに失敗してもキャッシュ版へフォールバックして `/neoswitch:off` を守ります。
 - **複数のバックエンド。** 公式 `agy` 経由の Google アカウントのほか、`GEMINI_API_KEY`、Vertex AI、実験的な OpenAI Responses バックエンドに対応します。
@@ -69,7 +69,7 @@ Google の利用規約警告を表示し、Google 公式の [Antigravity CLI（`
 - **モデル表示:** Claude Code 上部のヘッダーには `claude-opus-5-5` のような Claude モデル名が表示されたままで、`/model` でもバックエンドモデルは変わりません。Claude Code 2.1.326 以降では、NeoSwitch が有効なあいだプロンプト下に `Gemini 4 Neon answers this session` と表示されます。
 - **応答待ち・`/effort`・思考ブロック:** 最初の文字が出るまで 5〜40 秒かかることがあります。`/effort low` で応答開始を早められ（Antigravity と Gemini API / Vertex AI の両方で有効）、`NEOSWITCH_SHOW_THINKING=on` を設定すると上流の思考を Claude Code の思考ブロックとして表示します。
 - **インストール・更新後の初回実行:** インストールや更新後最初の NeoSwitch コマンドは、検証済みリリースバイナリのビルドまたはダウンロードのため最大 1 分ほどかかることがあります。
-- **Auto Mode:** NeoSwitch 内蔵のフェイルクローズ安全分類器（Antigravity では `gemini-3.8-flash`、Claude 利用枠消費なし・再起動不要）でそのまま動きます。無効化は `NEOSWITCH_SAFEGUARD=off`、ご自身の Claude ログインで判定させたい場合は `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude` で起動してください（Claude 利用枠を少し消費し、無応答時は Gemini にフォールバックします）。
+- **Auto Mode:** NeoSwitch 内蔵のフェイルクローズ安全分類器（Antigravity では `gemini-4-hydrogen`、Claude 利用枠消費なし・再起動不要）でそのまま動きます。無効化は `NEOSWITCH_SAFEGUARD=off`、ご自身の Claude ログインで判定させたい場合は `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude` で起動してください（Claude 利用枠を少し消費し、無応答時は Gemini にフォールバックします）。
 - **1 日 1 回の案内:** NeoSwitch の設定後は、使っていない新しいセッションの冒頭にプロジェクトあたり 1 日 1 回まで `/neoswitch:on` の案内が出ます（`/neoswitch:off` を実行したプロジェクトでは非表示。`NEOSWITCH_NO_HINT=1` でオフ）。
 - **自動更新:** 新しいリリースが出るとセッション通知と `/neoswitch:status` でお知らせします。自動更新がオンなら、新しいセッションが始まったタイミングで開いているウィンドウも自動で新しいデーモンへ移行します。
 

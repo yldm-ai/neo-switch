@@ -15,7 +15,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 - **单会话热切，原地切回。** `/neoswitch:on` 和 `/neoswitch:off` 只作用于当前会话，从下一条消息立即生效；同项目的其他窗口和新建会话留在 Claude，最后一个切换会话关闭后自动清理项目配置。
 - **完整保留 Claude Code 原生体验。** 不写入 `ANTHROPIC_AUTH_TOKEN`，`claude.ai` 连接器照常工作；Antigravity 下内置 `WebSearch` 走 Google 搜索；Auto Mode 开箱即用，自带默认保守拦截（fail-closed）的安全分类器（无需重启、零 Claude 用量）；`/effort` 和可选思考块（`NEOSWITCH_SHOW_THINKING`）平滑映射到 Gemini。
 - **原生秒出命令与实时配额。** 在 Claude Code 2.1.326 及以上版本上，`/neoswitch:login`、`/neoswitch:on`、`/neoswitch:off` 和 `/neoswitch:status` 直接本地应答，不消耗模型回合；输入框下方常驻当前回答模型的提示行；`/neoswitch:status` 零消耗展示 5 小时与每周 Antigravity 配额进度条及重置时间（`-v` 可看全部配额组和剩余 credits）。
-- **专为真实长会话打磨。** ACP 会话复用与分块重放绕开 `agy` 的 192 KB 截断；瘦身自定义 agent 将 `agy` 的提示开销从约 14k token 压到 1k 以下；支持并行工具调用与 JSON 转义自动修复；提示建议与会话标题自动分流到 `gemini-3.8-flash`，节省 Gemini 4 Neon 配额。
+- **专为真实长会话打磨。** ACP 会话复用与分块重放绕开 `agy` 的 192 KB 截断；瘦身自定义 agent 将 `agy` 的提示开销从约 14k token 压到 1k 以下；SSE 保活 ping 保护多分钟 workflow 轮次；支持并行工具调用与 JSON 转义自动修复；提示建议与会话标题自动分流到 `gemini-4-hydrogen`（按序回退 `gemini-4-carbon` / `gemini-3.8-flash`），节省 Gemini 4 Neon 配额。
 - **本地、隔离、可逆。** 流量仅走本机 TLS，CA 私钥签发后即丢弃；NeoSwitch 从不读取、保存或重放 Google OAuth 令牌；`agy` 运行在独立工作目录中，其自带文件与终端工具被瘦身 agent 与逐回合对账的 `PreToolUse` hook 双重封锁；关闭时自动还原你原有的 `NODE_EXTRA_CA_CERTS` 和 `ANTHROPIC_CUSTOM_HEADERS`。
 - **支持 SSH 与无缝更新。** `/neoswitch:login` 同时提供浏览器登录和远程 SSH 粘贴码流程；插件更新时新 daemon 自动接管端口，无需关闭已开窗口；构建或下载失败时自动回退已缓存版本，确保 `/neoswitch:off` 始终可用。
 - **多后端支持。** 默认通过官方 `agy` 使用 Google 账号，也支持 `GEMINI_API_KEY`、Vertex AI 以及实验性的 OpenAI Responses 后端。
@@ -69,7 +69,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 - **模型标签：** Claude Code 顶部标题栏仍显示 Claude 型号名（如 `claude-opus-5-5`），用 `/model` 切换也不会改变实际后端模型。在 Claude Code 2.1.326 及以上版本上，NeoSwitch 生效时输入框下方会显示 `Gemini 4 Neon answers this session`。
 - **首字延迟、`/effort` 与思考块：** 回复可能需要 5 到 40 秒才开始出字。`/effort low` 可让回复更快开始（Antigravity 与 Gemini API / Vertex AI 均有效），设置 `NEOSWITCH_SHOW_THINKING=on` 可将上游推理过程展示为 Claude Code 思考块。
 - **安装或更新后的首次运行：** 安装或更新后的第一条 NeoSwitch 命令可能需要等待约一分钟，用于编译或下载并校验发布版二进制文件。
-- **Auto Mode：** 开箱即用，由 NeoSwitch 内置的 fail-closed 安全分类器负责判定（Antigravity 下使用 `gemini-3.8-flash`，零 Claude 用量、无需重启）。设置 `NEOSWITCH_SAFEGUARD=off` 可关闭它；如需改由 Claude 用你的 Claude 登录检查操作，可用 `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude` 启动（消耗少量 Claude 用量，Claude 无应答时回退到 Gemini）。
+- **Auto Mode：** 开箱即用，由 NeoSwitch 内置的 fail-closed 安全分类器负责判定（Antigravity 下使用 `gemini-4-hydrogen`，零 Claude 用量、无需重启）。设置 `NEOSWITCH_SAFEGUARD=off` 可关闭它；如需改由 Claude 用你的 Claude 登录检查操作，可用 `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude` 启动（消耗少量 Claude 用量，Claude 无应答时回退到 Gemini）。
 - **每日一次提示：** 设置好 NeoSwitch 后，未开启它的新会话每个项目每天最多显示一行 `/neoswitch:on` 提示（运行过 `/neoswitch:off` 的项目不再显示；设置 `NEOSWITCH_NO_HINT=1` 可关闭）。
 - **自动更新：** 有新版本时，会话提示和 `/neoswitch:status` 会告知。开启自动更新后，一旦有新的 Claude Code 会话启动，已打开的窗口也会自动平滑切换到新版 daemon。
 

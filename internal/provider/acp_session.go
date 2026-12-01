@@ -31,7 +31,7 @@ import (
 
 const (
 	// acpIdleSessions is how many answered sessions one agy keeps for reuse. Sessions of a main thread are closed last.
-	acpIdleSessions = 16
+	acpIdleSessions = 32
 	// acpIdleTimeout is how long an answered session waits for the next request of its conversation.
 	acpIdleTimeout = 30 * time.Minute
 )
@@ -77,6 +77,8 @@ type acpSession struct {
 	systemText string
 	// level is the thought level NeoSwitch selected, or "" for agy's default.
 	level acp.SessionConfigValueId
+	// defaultLevel is the session's initial thought_level advertised by agy, used to restore the default after low-thinking replay chunks.
+	defaultLevel acp.SessionConfigValueId
 	// model is the model that answers the session; a request continues only a session of the model it asks for.
 	model string
 	// owner is the owner of the request the session answered last (originRole), "" when Claude Code did not say.

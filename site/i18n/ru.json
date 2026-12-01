@@ -89,7 +89,7 @@
   "websearch_acp": "Поддерживается через поиск Google",
   "row_automode": "Проверки режима Auto",
   "automode_api": "Встроенный fail-closed классификатор",
-  "automode_acp": "Встроенный классификатор (<code>gemini-3.8-flash</code>, нулевой расход Claude)",
+  "automode_acp": "Встроенный классификатор (<code>gemini-4-hydrogen</code>, нулевой расход Claude)",
   "row_images": "Изображения",
   "images_acp": "Если <code>agy</code> предлагает ввод изображений",
   "effort_api": "Передаётся как уровень размышлений Gemini (также сопоставляет <code>thinking.budget_tokens</code>)",
