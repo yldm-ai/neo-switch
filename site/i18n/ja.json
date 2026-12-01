@@ -75,7 +75,7 @@
   "cred_vertex_signin": "Google Cloud Application Default Credentials",
   "cred_vertex_notes": "使えるかはプロジェクトとリージョンによります。",
   "warn_title": "Antigravity 利用規約について。",
-  "warn_body": "<a href=\"https://antigravity.google/terms\">Google Antigravity 利用規約</a>（第 6 条）は、サードパーティのソフトウェアを通じた Antigravity へのアクセスを違反とみなしており、Google は関係する Antigravity のアカウントを停止または終了できます。Antigravity OAuth 経由で Claude Code をルーティングすることはこれに該当します。サインインするアカウントについてそのリスクを受け入れる場合にのみ使ってください。そうでなければ Gemini API キーか Vertex AI を使ってください。",
+  "warn_body": "<a href=\"https://antigravity.google/terms\">Google Antigravity 利用規約</a>（第 6 条）は、未改変の <code>agy</code> を ACP 経由でサードパーティ UI から使うことやサブエージェントとして呼び出すことを認めていますが、外部エージェントループ向けの生のモデルプロキシ（raw model proxy）として Antigravity ハーネスを転用することを禁じています。Antigravity OAuth 経由で Claude Code をルーティングすることはこれに該当し、Antigravity へのアクセスが停止されることがあります（異議申し立て経路あり。Google は広範な Google アカウント自体には影響しないとしています）。そのリスクを受け入れる場合にのみ使ってください。そうでなければ Gemini API キーか Vertex AI を使ってください。",
   "compat_sub": "すべての変更に対して実際の Claude Code CLI を使った自動 E2E スイートを実行しており、実モデルがツールプロトコルにどれだけ従えるかは日常のコーディングで継続的に検証しています。",
   "compat_th_capability": "機能",
   "row_streaming": "テキストのストリーミング",

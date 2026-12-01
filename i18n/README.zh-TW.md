@@ -43,7 +43,7 @@ NeoSwitch 讓你把單一 Claude Code 工作階段切換到 Google 的 Gemini 4 
 它會先顯示 Google 的條款警告，若本機尚未安裝 Google 官方 [Antigravity 命令列工具（`agy`）](https://antigravity.google/download) 則自動裝到 `~/.local/bin`（約 230 MB），接著在瀏覽器開啟 Google 登入，並為目前工作階段開啟 NeoSwitch。指令也會印出連結供遠端/SSH 機器使用：在任意裝置開啟登入，並在 Claude Code 2.1.326+ 的對話框中貼上授權碼（較舊版本、WSL 或透過 SSH 連線的桌面版則執行 `/neoswitch:login <code>`）。再次執行 `/neoswitch:login` 可切換 Google 帳號，執行 `/neoswitch:login cancel` 保留目前帳號。想改用 API key 或 Vertex AI？見 [docs/cli.md](../docs/cli.md#gemini-api-key)（英文）。
 
 > [!WARNING]
-> [Google Antigravity 服務條款](https://antigravity.google/terms)（第 6 條）禁止透過其他工具使用 Antigravity，NeoSwitch 就屬於這類工具。Google 可能暫停或關閉這樣做的人的 Antigravity 帳號。`/neoswitch:login` 每次都會重複這則警告。不接受這個風險，就不要登入。
+> [Google Antigravity 服務條款](https://antigravity.google/terms)（第 6 條）允許透過 ACP 在第三方介面中或作為子代理執行未修改的 `agy`，但禁止將 Antigravity harness 用作外部 agent 迴圈的原始模型代理（raw model proxy）——這正是 NeoSwitch 路由 Claude Code 的方式。違規可能導致暫停你的 Antigravity 存取權限（提供申訴管道；Google 聲明不會影響你的主 Google 帳號）。`/neoswitch:login` 每次都會重複這則警告。不接受這個風險，就不要登入，或改用 Gemini API key 或 Vertex AI。
 
 **3. 傳送下一則訊息。** 目前工作階段從下一則訊息起使用 Gemini 4 Neon，同專案其他視窗與新工作階段繼續使用 Claude。如果回覆提示因透過閘道啟動而需要重新啟動，請不經閘道在同一個專案裡重新執行 `claude`。
 

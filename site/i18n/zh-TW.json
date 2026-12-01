@@ -75,7 +75,7 @@
   "cred_vertex_signin": "Google Cloud Application Default Credentials",
   "cred_vertex_notes": "能否存取取決於你的專案與區域。",
   "warn_title": "Antigravity 服務條款。",
-  "warn_body": "<a href=\"https://antigravity.google/terms\">Google Antigravity 服務條款</a>（第 6 條）將透過第三方軟體存取 Antigravity 視為違約，Google 可以停權或終止相關的 Antigravity 帳號。透過 Antigravity OAuth 路由 Claude Code 屬於這種情況。只有在你願意讓登入的帳號承擔這項風險時才使用；否則請使用 Gemini API key 或 Vertex AI。",
+  "warn_body": "<a href=\"https://antigravity.google/terms\">Google Antigravity 服務條款</a>（第 6 條）允許透過 ACP 在第三方介面中或作為子代理執行未修改的 <code>agy</code>，但禁止將 Antigravity harness 用作外部 agent 迴圈的原始模型代理（raw model proxy）。透過 Antigravity OAuth 路由 Claude Code 屬於這種情況，可能導致暫停你的 Antigravity 存取權限（提供申訴管道；Google 聲明不會影響你的主 Google 帳號）。只有在你接受這項風險時才使用；否則請使用 Gemini API key 或 Vertex AI。",
   "compat_sub": "每次變更都會執行真實 Claude Code CLI 的自動化端對端測試套件；真實模型遵循 Claude Code 工具協定的實際效果也在日常寫程式中持續驗證。",
   "compat_th_capability": "功能",
   "row_streaming": "串流文字",
