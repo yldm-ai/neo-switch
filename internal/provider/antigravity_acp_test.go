@@ -83,6 +83,7 @@ const (
 //   - hang-first: the first prompt streams a thought and then hangs until session/cancel, which it answers with stopReason cancelled; later prompts answer "after-cancel" once that happened
 //   - quiet-first: the first prompt hangs without any output; later prompts answer normally
 //   - hang: prompts never answer and produce no output
+//   - slow: answers "<session> <prompts received in all sessions>" after 300 ms
 //   - effort: sessions offer thought_level low and high; answers with the level the client selected, or "unset"
 //   - exit: the process dies on session/prompt
 //   - stream, tool: answer with streamEnvelope or a tool call, one character per chunk
@@ -434,6 +435,9 @@ func runFakeACP(mode string) {
 				os.Exit(1)
 			case "hang":
 				continue
+			case "slow":
+				time.Sleep(300 * time.Millisecond)
+				p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, prompts)
 			case "quiet-first":
 				if prompts == 1 {
 					continue

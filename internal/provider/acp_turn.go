@@ -1,0 +1,437 @@
+package provider
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/genai"
+
+	"github.com/yldm-ai/neo-switch/internal/translate"
+)
+
+// An acpTurn is one answer agy writes for Claude Code. It outlives the HTTP request that started it, so that Claude Code's retry of the same request picks the answer up instead of starting it over.
+//
+// Why: a long agent turn, such as one Write of a 100 KB document, needs 6-8 minutes of agy time after the conversation is read. Claude Code gives up on a request first in several ways: NeoSwitch's own 10-minute request timeout, and after a failed stream its non-streaming fallback, which it aborts after 5 minutes (2.1.334, function mao). Each retry then started over: a new session reading the conversation again in several prompts, the same long answer, the same timeout. On 2026-12-02 two workflow agents looped like this for 2.5 hours.
+//
+// A turn is shared only by requests Claude Code identifies (a session id): its key is the requester and everything that decides the answer (see turnKeyFor). When the last request waiting for a turn goes away, the turn keeps running for turnGrace, then is cancelled in agy, so an interrupted request does not keep spending quota. A finished answer, or an error Claude Code does not retry, is kept for the same grace for a retry to collect; an error Claude Code retries is not, so the retry starts over.
+type acpTurn struct {
+	key   [32]byte
+	owner string
+	// shared is false for a request Claude Code did not identify: such a turn is never joined and ends with its request.
+	shared bool
+	cancel context.CancelCauseFunc
+	// stopped is closed once the turn's work has ended, whether it finished or was cancelled.
+	stopped chan struct{}
+	started time.Time
+
+	mu       sync.Mutex
+	events   []turnEvent
+	changed  chan struct{}
+	finished bool
+	err      error
+	final    *genai.GenerateContentResponse
+	x        *acpExchange
+	answer   []*genai.Part
+	exact    bool
+	// ended is set once x.end ran: the session was kept for the next request or closed.
+	ended    bool
+	dropped  bool
+	attached int
+	timer    *time.Timer
+}
+
+// turnEvent is one piece of a turn's answer as Claude Code receives it: reasoning text, answer text, or the final response with the tool calls, finish reason and usage.
+type turnEvent struct {
+	thought bool
+	text    string
+}
+
+var (
+	// errTurnAbandoned cancels an answer no request picked up within the grace. agy may be stuck then: requestErrorFor restarts it when it has been silent too (the grace is longer than acpStuckAfter).
+	errTurnAbandoned = errors.New("no request was waiting for the answer anymore")
+	// errTurnSuperseded cancels an answer whose request ended for a reason that says nothing about agy: the sender moved on, the request was not shared, or NeoSwitch is closing.
+	errTurnSuperseded = errors.New("the answer is no longer needed")
+	errTurnTooLong    = errors.New("the answer took longer than NeoSwitch allows one answer")
+)
+
+// acpTurnLifetime bounds one answer across all the requests waiting for it. Claude Code retries a request up to 10 times; a turn running this long is stuck, not slow.
+const acpTurnLifetime = 30 * time.Minute
+
+// defaultTurnGrace is how long a turn keeps running, or keeps its answer, with no request waiting for it. Claude Code's next retry arrives within 0.5-32 s of backoff plus jitter (the longest gap seen on 2026-12-02 was 33 s); longer waits (CLAUDE_CODE_RETRY_WATCHDOG, a retry-after header) start the answer over.
+const defaultTurnGrace = 2 * time.Minute
+
+// retryPickupEnvVar turns off keeping an answer for Claude Code's retry: each answer then stops when its request ends.
+const retryPickupEnvVar = "NEOSWITCH_RETRY_PICKUP"
+
+func turnGraceFromEnv() time.Duration {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(retryPickupEnvVar))) {
+	case "0", "false", "no", "off":
+		return 0
+	}
+	return defaultTurnGrace
+}
+
+// turnKeyFor is what makes two requests the same request: who sent it and everything that decides the answer. It leaves out the output limit and thinking level, which Claude Code's non-streaming fallback lowers (max_tokens to 64000, budget_tokens clamped), and whether the request streams.
+func turnKeyFor(req translate.Request) [32]byte {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	o := req.Origin
+	_ = enc.Encode([]string{o.Session, o.Agent, o.Class, o.Kind})
+	_ = enc.Encode(req.IncludeThoughts)
+	var config genai.GenerateContentConfig
+	if req.Config != nil {
+		config = *req.Config
+	}
+	_ = enc.Encode(config.SystemInstruction)
+	_ = enc.Encode(config.Tools)
+	_ = enc.Encode(config.ToolConfig)
+	_ = enc.Encode(req.Contents)
+	var key [32]byte
+	copy(key[:], h.Sum(nil))
+	return key
+}
+
+// turnOwner is who in Claude Code sent the request: one sender waits for one answer at a time.
+func turnOwner(o translate.Origin) string {
+	return strings.Join([]string{o.Session, o.Agent, o.Class, o.Kind}, "\x00")
+}
+
+// attachTurn returns the turn answering req: the one already running or kept for the same request, or a new one. The caller must call detachTurn once it stops waiting.
+func (a *AntigravityACP) attachTurn(ctx context.Context, req translate.Request) *acpTurn {
+	shared := req.Origin.Session != "" && a.turnGrace > 0
+	key := turnKeyFor(req)
+	a.turnsMu.Lock()
+	defer a.turnsMu.Unlock()
+	if shared {
+		if t := a.turns[key]; t != nil {
+			if t.timer != nil {
+				t.timer.Stop()
+			}
+			t.mu.Lock()
+			t.attached++
+			progress := len(t.events)
+			finished := t.finished
+			t.mu.Unlock()
+			acpLogger.Warn("Claude Code retried a request; continuing the answer Antigravity is still writing", "age", time.Since(t.started).Round(time.Second), "chunks", progress, "finished", finished, "class", req.Origin.Class, "kind", req.Origin.Kind)
+			return t
+		}
+		// The sender moved on to another request: an answer nobody waits for anymore is cancelled now rather than after the grace.
+		owner := turnOwner(req.Origin)
+		for _, old := range a.turns {
+			if old.owner == owner && old.idle() {
+				a.dropLocked(old, errTurnSuperseded)
+			}
+		}
+	}
+	// A shared turn runs on its own clock; any other keeps its request's deadline, as a plain call would.
+	parent := ctx
+	if shared {
+		parent = context.WithoutCancel(ctx)
+	}
+	tctx, cancel := context.WithCancelCause(parent)
+	tctx, stop := context.WithTimeoutCause(tctx, acpTurnLifetime, errTurnTooLong)
+	t := &acpTurn{
+		key: key, owner: turnOwner(req.Origin), shared: shared,
+		cancel:  func(cause error) { cancel(cause); stop() },
+		stopped: make(chan struct{}), started: time.Now(),
+		changed: make(chan struct{}), attached: 1,
+	}
+	if shared {
+		if a.turns == nil {
+			a.turns = make(map[[32]byte]*acpTurn)
+		}
+		a.turns[key] = t
+	}
+	go func() {
+		defer close(t.stopped)
+		defer t.cancel(nil)
+		a.produce(tctx, t, req)
+	}()
+	return t
+}
+
+// detachTurn is called by a request that stopped waiting for t, with or without its answer. The last one to go starts the grace; with none, an unfinished turn is cancelled at once.
+func (a *AntigravityACP) detachTurn(t *acpTurn) {
+	a.turnsMu.Lock()
+	defer a.turnsMu.Unlock()
+	t.mu.Lock()
+	t.attached--
+	idle := t.attached == 0
+	t.mu.Unlock()
+	if !idle {
+		return
+	}
+	if !t.shared || a.turns[t.key] != t {
+		a.dropLocked(t, errTurnSuperseded)
+		return
+	}
+	t.timer = time.AfterFunc(a.turnGrace, func() {
+		a.turnsMu.Lock()
+		defer a.turnsMu.Unlock()
+		if t.idle() {
+			a.dropLocked(t, errTurnAbandoned)
+		}
+	})
+}
+
+// dropLocked forgets t, cancels its work in agy for cause if it is still running, and closes its session if no request took its answer. a.turnsMu is held.
+func (a *AntigravityACP) dropLocked(t *acpTurn, cause error) {
+	if a.turns[t.key] == t {
+		delete(a.turns, t.key)
+	}
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+	t.mu.Lock()
+	t.dropped = true
+	running := !t.finished
+	t.endLocked(nil, false)
+	t.mu.Unlock()
+	if running {
+		if t.shared {
+			acpLogger.Warn("Cancelling an answer in Antigravity that no request is waiting for", "age", time.Since(t.started).Round(time.Second), "reason", cause)
+		}
+		t.cancel(cause)
+	}
+}
+
+// forget removes t from the turns a retry can join, leaving it to the requests already waiting for it.
+func (a *AntigravityACP) forget(t *acpTurn) {
+	a.turnsMu.Lock()
+	defer a.turnsMu.Unlock()
+	if a.turns[t.key] == t {
+		delete(a.turns, t.key)
+	}
+}
+
+// dropTurns cancels every turn, for Close.
+func (a *AntigravityACP) dropTurns() {
+	a.turnsMu.Lock()
+	defer a.turnsMu.Unlock()
+	for _, t := range a.turns {
+		a.dropLocked(t, errTurnSuperseded)
+	}
+}
+
+func (t *acpTurn) idle() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.attached == 0
+}
+
+func (t *acpTurn) add(event turnEvent) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.events = append(t.events, event)
+	t.signalLocked()
+}
+
+func (t *acpTurn) signalLocked() {
+	close(t.changed)
+	t.changed = make(chan struct{})
+}
+
+// fail ends the turn with err. An error Claude Code does not retry is kept for its retries to collect at once; any other is not, so the next retry starts over instead of failing in an instant.
+func (a *AntigravityACP) fail(t *acpTurn, err error) {
+	t.mu.Lock()
+	t.finished, t.err = true, err
+	t.signalLocked()
+	t.mu.Unlock()
+	var unavailable *translate.UnavailableError
+	if !errors.As(err, &unavailable) {
+		a.forget(t)
+	}
+}
+
+// complete ends the turn with its answer. The session stays open until a request delivers the answer or the turn is dropped.
+func (t *acpTurn) complete(x *acpExchange, final *genai.GenerateContentResponse, answer []*genai.Part, exact bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.finished, t.final, t.x, t.answer, t.exact = true, final, x, answer, exact
+	if t.dropped {
+		t.endLocked(nil, false)
+	}
+	t.signalLocked()
+}
+
+// delivered records that Claude Code received the answer: the session is kept for the conversation's next request when the answer was exact.
+func (t *acpTurn) delivered() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.endLocked(t.answer, t.exact)
+}
+
+func (t *acpTurn) endLocked(answer []*genai.Part, keep bool) {
+	if t.ended || t.x == nil {
+		return
+	}
+	t.ended = true
+	t.x.end(answer, keep)
+}
+
+// read returns the events after the first from, and the state of the turn; changed is closed when there is more.
+func (t *acpTurn) read(from int) (events []turnEvent, final *genai.GenerateContentResponse, err error, finished bool, changed <-chan struct{}) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.events[from:], t.final, t.err, t.finished, t.changed
+}
+
+// produce writes the turn's answer: it runs the request in agy, decodes the JSON envelope as the answer arrives, and repairs a malformed tool call once. Each event is decoded once, here, so every request waiting for the turn receives the same text and the same tool call ids.
+func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.Request) {
+	queue := newChunkQueue[acpChunk]()
+	pushText := func(text string) { queue.push(acpChunk{text: text}) }
+	type outcome struct {
+		x   *acpExchange
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var onThought func(string)
+		if req.IncludeThoughts {
+			onThought = func(text string) { queue.push(acpChunk{thought: true, text: text}) }
+		}
+		x, err := a.run(ctx, req, pushText, onThought)
+		done <- outcome{x, err}
+	}()
+	names := answerToolNames(req)
+	decoder := envelopeDecoder{toolNames: names}
+	// repaired is set once the session was asked to write a malformed tool call again.
+	repaired := false
+	relay := func() {
+		for _, chunk := range queue.drain() {
+			if chunk.thought {
+				if chunk.text != "" {
+					t.add(turnEvent{thought: true, text: chunk.text})
+				}
+				continue
+			}
+			if delta := decoder.feed(chunk.text); delta != "" {
+				t.add(turnEvent{text: delta})
+			}
+		}
+	}
+	for {
+		select {
+		case <-queue.ready:
+			relay()
+		case out := <-done:
+			// Every chunk is queued before the prompt returns, so draining here loses nothing.
+			relay()
+			if out.err != nil {
+				// run and repairToolUse close the session and release agy when they fail.
+				a.fail(t, out.err)
+				return
+			}
+			x := out.x
+			rawAnswer := decoder.raw.String()
+			parts, err := decoder.finish(x.result)
+			if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) && !repaired {
+				// The tool call has not reached Claude Code, so it is repaired. Text sent before it stays sent: the new answer is buffered, and finish delivers only what it adds to that text.
+				repaired = true
+				streamed := decoder.emitted.String()
+				decoder = envelopeDecoder{mode: envelopeBuffered, toolNames: names}
+				decoder.emitted.WriteString(streamed)
+				go func() {
+					if err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText); err != nil {
+						done <- outcome{nil, err}
+						return
+					}
+					done <- outcome{x, nil}
+				}()
+				continue
+			}
+			if repaired {
+				err = secondMalformed(err)
+				x.session.consecutiveRepairs++
+				if x.session.consecutiveRepairs >= 2 {
+					decoder.exact = false
+				}
+			} else if err == nil {
+				x.session.consecutiveRepairs = 0
+			}
+			if err != nil {
+				x.end(nil, false)
+				a.fail(t, err)
+				return
+			}
+			t.complete(x, acpFinalResponse(parts, x.result), decoder.answer, decoder.exact)
+			return
+		}
+	}
+}
+
+// awaitTurn passes the turn's events to emit until the final response or an error, or until ctx ends. It returns the final response, or the error to report.
+func awaitTurn(ctx context.Context, t *acpTurn, emit func(turnEvent) bool) (*genai.GenerateContentResponse, error, bool) {
+	next := 0
+	for {
+		events, final, err, finished, changed := t.read(next)
+		for _, event := range events {
+			next++
+			if !emit(event) {
+				return nil, nil, false
+			}
+		}
+		if finished {
+			return final, err, true
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, ctx.Err(), true
+		}
+	}
+}
+
+// withUsage returns final with usage when it has none, without changing the response other requests share.
+func withUsage(final *genai.GenerateContentResponse, usage *genai.GenerateContentResponseUsageMetadata) *genai.GenerateContentResponse {
+	if final.UsageMetadata != nil || usage == nil {
+		return final
+	}
+	copied := *final
+	copied.UsageMetadata = usage
+	return &copied
+}
+
+// mergedAnswer is the turn's answer as one response: the reasoning, then the text, then the tool calls.
+func mergedAnswer(events []turnEvent, final *genai.GenerateContentResponse) *genai.GenerateContentResponse {
+	var thoughts, text strings.Builder
+	for _, event := range events {
+		if event.thought {
+			thoughts.WriteString(event.text)
+		} else {
+			text.WriteString(event.text)
+		}
+	}
+	var calls []*genai.Part
+	if len(final.Candidates) > 0 && final.Candidates[0].Content != nil {
+		for _, part := range final.Candidates[0].Content.Parts {
+			if part.FunctionCall != nil {
+				calls = append(calls, part)
+			} else {
+				text.WriteString(part.Text)
+			}
+		}
+	}
+	var parts []*genai.Part
+	if thoughts.Len() > 0 {
+		parts = append(parts, &genai.Part{Text: thoughts.String(), Thought: true})
+	}
+	if text.Len() > 0 {
+		parts = append(parts, &genai.Part{Text: text.String()})
+	}
+	parts = append(parts, calls...)
+	merged := *final
+	merged.Candidates = []*genai.Candidate{{Content: &genai.Content{Role: genai.RoleModel, Parts: parts}}}
+	if len(final.Candidates) > 0 {
+		candidate := *final.Candidates[0]
+		candidate.Content = merged.Candidates[0].Content
+		merged.Candidates[0] = &candidate
+	}
+	return &merged
+}
