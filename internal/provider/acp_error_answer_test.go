@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/yldm-ai/neo-switch/internal/translate"
@@ -19,6 +20,7 @@ func TestAgyAnswerErrorClassifiesAgyErrorLine(t *testing.T) {
 		{"server error", "\n⚠️ UNAVAILABLE (code 503): The service is currently unavailable.", &translate.RetryableError{}},
 		{"bad request", "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.", &translate.UnavailableError{}},
 		{"too long", "⚠ INVALID_ARGUMENT (code 400): The input token count exceeds the maximum", &translate.UnavailableError{}},
+		{"plan quota without code", "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 36m46s.\n", &translate.UnavailableError{}},
 		{"plain warning", "⚠ Careful: this deletes files.", nil},
 		{"envelope", `{"text":"⚠ RESOURCE_EXHAUSTED (code 429): quoted"}`, nil},
 		{"quoted later", "Antigravity said ⚠ RESOURCE_EXHAUSTED (code 429)", nil},
@@ -70,6 +72,29 @@ func TestACPAgyErrorAnswerBecomesRateLimit(t *testing.T) {
 	}
 	if !errors.As(streamErr, &rateLimited) {
 		t.Fatalf("Stream: got %T %v, want a rate limit", streamErr, streamErr)
+	}
+}
+
+// A used-up plan quota arrives as a code-less warning line ending a normal turn. It must reach Claude Code as an error it does not retry, naming when the quota resets, never as the model's final words.
+func TestACPAgyQuotaLineBecomesUnavailable(t *testing.T) {
+	a := newFakeACP(t, "agy-error-quota")
+	var unavailable *translate.UnavailableError
+	if _, err := a.Generate(context.Background(), textRequest("hi")); !errors.As(err, &unavailable) || !strings.Contains(unavailable.Message, "Resets in 36m46s") {
+		t.Fatalf("Generate: got %T %v, want unavailable naming the reset", err, err)
+	}
+	var chunks int
+	var streamErr error
+	for resp, err := range a.Stream(context.Background(), textRequest("hi")) {
+		if err != nil {
+			streamErr = err
+			break
+		}
+		if resp != nil {
+			chunks++
+		}
+	}
+	if chunks != 0 || !errors.As(streamErr, &unavailable) {
+		t.Fatalf("Stream: chunks=%d err=%T %v, want no text and unavailable", chunks, streamErr, streamErr)
 	}
 }
 

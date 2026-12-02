@@ -530,9 +530,9 @@ func TestSyntaxErrorSnippetUTF8AndNotInError(t *testing.T) {
 
 func TestACPRepairUsesLowThinkingAndReusesSession(t *testing.T) {
 	cases := []struct {
-		name      string
-		level     genai.ThinkingLevel
-		wantNext  string
+		name     string
+		level    genai.ThinkingLevel
+		wantNext string
 	}{
 		{"explicit high", genai.ThinkingLevelHigh, "high"},
 		{"default empty", "", "high"},
