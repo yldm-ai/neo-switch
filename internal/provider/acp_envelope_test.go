@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -509,5 +510,187 @@ func TestEnvelopeDecoderStreamsTextAndParallelToolUses(t *testing.T) {
 	}
 	if !d.exact || len(d.answer) != 3 {
 		t.Fatalf("exact=%v answer=%#v", d.exact, d.answer)
+	}
+}
+
+func TestSyntaxErrorSnippetUTF8AndNotInError(t *testing.T) {
+	raw := `{"tool_use":{"name":"Write","input":{"content":"前缀使用 "这里" 导致 JSON 报错"}}}`
+	_, _, err := parseAnswer(raw)
+	var malformed *malformedToolUseError
+	if !errors.As(err, &malformed) {
+		t.Fatalf("err=%v, want *malformedToolUseError", err)
+	}
+	if malformed.snippet == "" || !strings.Contains(malformed.snippet, "这里") {
+		t.Fatalf("snippet=%q, want UTF-8 excerpt around error", malformed.snippet)
+	}
+	if strings.Contains(malformed.Error(), malformed.snippet) {
+		t.Fatalf("snippet must not leak into Error(): %q", malformed.Error())
+	}
+}
+
+func TestACPRepairUsesLowThinkingAndReusesSession(t *testing.T) {
+	cases := []struct {
+		name      string
+		level     genai.ThinkingLevel
+		wantNext  string
+	}{
+		{"explicit high", genai.ThinkingLevelHigh, "high"},
+		{"default empty", "", "high"},
+		// Unoffered xhigh falls back to agy's default (high), never staying stuck at low.
+		{"unoffered xhigh", genai.ThinkingLevelXhigh, "high"},
+	}
+	for _, tc := range cases {
+		for _, stream := range []bool{false, true} {
+			modeName := "generate"
+			if stream {
+				modeName = "stream"
+			}
+			t.Run(tc.name+"/"+modeName, func(t *testing.T) {
+				a := newFakeACP(t, "tool-malformed-reuse")
+				req1 := textRequest("hi")
+				req1.ThinkingLevel = tc.level
+				var turn1Parts []*genai.Part
+				if stream {
+					for _, ch := range collectStream(t, a, req1) {
+						turn1Parts = append(turn1Parts, ch.Candidates[0].Content.Parts...)
+					}
+				} else {
+					resp, err := a.Generate(context.Background(), req1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					turn1Parts = resp.Candidates[0].Content.Parts
+				}
+				if len(turn1Parts) != 1 || turn1Parts[0].FunctionCall == nil {
+					t.Fatalf("turn1 parts=%#v", turn1Parts)
+				}
+				cmd, _ := turn1Parts[0].FunctionCall.Args["command"].(string)
+				fields := strings.Fields(cmd)
+				if len(fields) != 4 || fields[1] != "2" || fields[2] != "low" || fields[3] != "near=true" {
+					t.Fatalf("repair command=%q, want '<sid> 2 low near=true'", cmd)
+				}
+				sid := fields[0]
+				req2 := translate.Request{
+					ThinkingLevel: tc.level,
+					Contents: []*genai.Content{
+						req1.Contents[0],
+						{Role: genai.RoleModel, Parts: turn1Parts},
+						{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+							ID: turn1Parts[0].FunctionCall.ID, Name: "Bash", Response: map[string]any{"output": "ok"},
+						}}}},
+					},
+				}
+				var turn2Text string
+				if stream {
+					for _, ch := range collectStream(t, a, req2) {
+						for _, p := range ch.Candidates[0].Content.Parts {
+							turn2Text += p.Text
+						}
+					}
+				} else {
+					resp2, err := a.Generate(context.Background(), req2)
+					if err != nil {
+						t.Fatal(err)
+					}
+					turn2Text = generatedText(t, resp2)
+				}
+				want2 := sid + " 3 " + tc.wantNext
+				if turn2Text != want2 {
+					t.Fatalf("turn2=%q, want %q (reused session with restored thought level)", turn2Text, want2)
+				}
+			})
+		}
+	}
+}
+
+func TestACPStreamDropsSessionWhenRepairedAnswerOmitsStreamedText(t *testing.T) {
+	a := newFakeACP(t, "text-tool-malformed-drop-text")
+	req1 := textRequest("hi")
+	var streamed strings.Builder
+	var call *genai.FunctionCall
+	for _, ch := range collectStream(t, a, req1) {
+		for _, p := range ch.Candidates[0].Content.Parts {
+			streamed.WriteString(p.Text)
+			if p.FunctionCall != nil {
+				call = p.FunctionCall
+			}
+		}
+	}
+	if streamed.String() != "Running it." || call == nil {
+		t.Fatalf("streamed=%q call=%#v", streamed.String(), call)
+	}
+	sid1 := strings.Fields(call.Args["command"].(string))[0]
+	// Claude Code echoes both the streamed text and the tool call; the session must NOT be reused.
+	req2 := translate.Request{
+		Contents: []*genai.Content{
+			req1.Contents[0],
+			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: streamed.String()}, {FunctionCall: call}}},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+				ID: call.ID, Name: "Bash", Response: map[string]any{"output": "ok"},
+			}}}},
+		},
+	}
+	resp2, err := a.Generate(context.Background(), req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fresh session starts with prompt 1, which in this fake mode triggers a malformed tool call and repairs at prompt 2 on a NEW session ID.
+	parts2 := resp2.Candidates[0].Content.Parts
+	if len(parts2) != 1 || parts2[0].FunctionCall == nil {
+		t.Fatalf("turn2 parts=%#v", parts2)
+	}
+	sid2 := strings.Fields(parts2[0].FunctionCall.Args["command"].(string))[0]
+	if sid2 == sid1 {
+		t.Fatalf("session %s was reused despite omitted streamed text", sid1)
+	}
+}
+
+func TestACPClosesSessionAfterTwoConsecutiveRepairs(t *testing.T) {
+	a := newFakeACP(t, "tool-malformed-reuse")
+	req1 := textRequest("hi")
+	resp1, err := a.Generate(context.Background(), req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call1 := resp1.Candidates[0].Content.Parts[0].FunctionCall
+	sid1 := strings.Fields(call1.Args["command"].(string))[0]
+
+	// Turn 2 triggers a second consecutive repair on the reused session.
+	req2 := translate.Request{
+		Contents: []*genai.Content{
+			req1.Contents[0],
+			{Role: genai.RoleModel, Parts: resp1.Candidates[0].Content.Parts},
+			{Role: genai.RoleUser, Parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: call1.ID, Name: "Bash", Response: map[string]any{"output": "trigger-malformed"}}},
+			}},
+		},
+	}
+	resp2, err := a.Generate(context.Background(), req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call2 := resp2.Candidates[0].Content.Parts[0].FunctionCall
+	fields2 := strings.Fields(call2.Args["command"].(string))
+	if fields2[0] != sid1 || fields2[1] != "4" {
+		t.Fatalf("turn2=%v, want reused session %s at prompt 4", fields2, sid1)
+	}
+
+	// Turn 3 must NOT reuse sid1 because consecutiveRepairs reached 2.
+	req3 := translate.Request{
+		Contents: append(slices.Clone(req2.Contents),
+			&genai.Content{Role: genai.RoleModel, Parts: resp2.Candidates[0].Content.Parts},
+			&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: call2.ID, Name: "Bash", Response: map[string]any{"output": "clean"}}},
+			}},
+		),
+	}
+	resp3, err := a.Generate(context.Background(), req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call3 := resp3.Candidates[0].Content.Parts[0].FunctionCall
+	sid3 := strings.Fields(call3.Args["command"].(string))[0]
+	if sid3 == sid1 {
+		t.Fatalf("session %s was reused after 2 consecutive repairs", sid1)
 	}
 }

@@ -298,7 +298,7 @@ func runFakeACP(mode string) {
 				}
 				options = append(options, map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": modelList[0], "options": choices})
 			}
-			if mode == "effort" || mode == "effort-history" {
+			if mode == "effort" || mode == "effort-history" || mode == "tool-malformed-reuse" {
 				options = append(options, map[string]any{
 					"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "high",
 					"options": []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}},
@@ -521,6 +521,31 @@ func runFakeACP(mode string) {
 				p.answer = head + `"tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
 				if mode != "tool-malformed" && strings.Contains(text, "was not valid JSON") {
 					p.answer = head + fmt.Sprintf(`"tool_use":{"name":"Bash","input":{"command":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
+				}
+			case "tool-malformed-reuse":
+				// Reports session id, prompt count, and active thought level across repair and continuation.
+				level := levels[p.sid]
+				if level == "" {
+					level = "unset"
+				}
+				switch {
+				case strings.Contains(text, "was not valid JSON"):
+					hasNear := strings.Contains(text, "near:")
+					p.answer = fmt.Sprintf(`{"tool_use":{"name":"Bash","input":{"command":"%s %d %s near=%v"}}}`, p.sid, sessionPrompts[p.sid], level, hasNear)
+				case sessionPrompts[p.sid] == 1 || strings.Contains(text, "trigger-malformed"):
+					p.answer = `{"tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
+				default:
+					p.answer = fmt.Sprintf(`{"text":"%s %d %s"}`, p.sid, sessionPrompts[p.sid], level)
+				}
+			case "text-tool-malformed-drop-text":
+				// Streams text before a malformed tool call, then omits "text" on the repair turn.
+				switch {
+				case strings.Contains(text, "was not valid JSON"):
+					p.answer = fmt.Sprintf(`{"tool_use":{"name":"Bash","input":{"command":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
+				case sessionPrompts[p.sid] == 1:
+					p.answer = `{"text":"Running it.","tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
+				default:
+					p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
 				}
 			case "thought":
 				p.thought = "First thought.| Second thought."

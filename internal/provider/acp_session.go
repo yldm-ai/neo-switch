@@ -77,8 +77,10 @@ type acpSession struct {
 	systemText string
 	// level is the thought level NeoSwitch selected, or "" for agy's default.
 	level acp.SessionConfigValueId
-	// defaultLevel is the session's initial thought_level advertised by agy, used to restore the default after low-thinking replay chunks.
+	// defaultLevel is the session's initial thought_level advertised by agy, used to restore the default after low-thinking replay chunks, low-thinking tool-call repairs, or when a later turn clears ThinkingLevel.
 	defaultLevel acp.SessionConfigValueId
+	// consecutiveRepairs counts back-to-back turns that needed a tool-call rewrite; reset to 0 on a clean turn, and capped to close sessions stuck in formatting drift.
+	consecutiveRepairs int
 	// model is the model that answers the session; a request continues only a session of the model it asks for.
 	model string
 	// owner is the owner of the request the session answered last (originRole), "" when Claude Code did not say.

@@ -218,9 +218,14 @@ func (a *AntigravityACP) Generate(ctx context.Context, req translate.Request) (*
 		if err := a.repairToolUse(ctx, x, req, malformed, func(text string) { raw.WriteString(text) }); err != nil {
 			return nil, err
 		}
-		parts, _, err = acpAnswerParts(raw.String(), x.result, names)
-		exact = false
+		parts, exact, err = acpAnswerParts(raw.String(), x.result, names)
 		err = secondMalformed(err)
+		x.session.consecutiveRepairs++
+		if x.session.consecutiveRepairs >= 2 {
+			exact = false
+		}
+	} else if err == nil {
+		x.session.consecutiveRepairs = 0
 	}
 	x.end(parts, exact && err == nil)
 	if err != nil {
@@ -342,7 +347,12 @@ func (a *AntigravityACP) Stream(ctx context.Context, req translate.Request) iter
 				}
 				if repaired {
 					err = secondMalformed(err)
-					decoder.exact = false
+					x.session.consecutiveRepairs++
+					if x.session.consecutiveRepairs >= 2 {
+						decoder.exact = false
+					}
+				} else if err == nil {
+					x.session.consecutiveRepairs = 0
 				}
 				if err != nil {
 					yield(nil, err)
@@ -423,10 +433,15 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		// Fast background models like gemini-4-hydrogen offer xhigh; keep prompt suggestions and titles at low thinking.
 		targetLevel = acp.SessionConfigValueId("low")
 	}
-	finalLevel := targetLevel
+	effectiveTarget := targetLevel
+	if effectiveTarget != "" && !offersConfigValue(x.session.options, acpThoughtLevel, effectiveTarget) {
+		effectiveTarget = ""
+	}
+	finalLevel := effectiveTarget
 	if finalLevel == "" {
 		finalLevel = x.session.defaultLevel
 	}
+	canRestore := finalLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, finalLevel)
 	for i, prompt := range prompts {
 		var textSink, thoughtSink func(string)
 		if i == len(prompts)-1 {
@@ -435,11 +450,11 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				thoughtSink = onThought
 			}
 		}
-		promptLevel := targetLevel
-		if i < len(prompts)-1 && finalLevel != "" {
+		promptLevel := effectiveTarget
+		if i < len(prompts)-1 && canRestore {
 			// Intermediate replay prompts only ask agy to reply "ok"; run them at low thinking so multi-prompt replay does not burn minutes on high/xhigh.
 			promptLevel = acp.SessionConfigValueId("low")
-		} else if i == len(prompts)-1 && len(prompts) > 1 && finalLevel != "" {
+		} else if i == len(prompts)-1 && canRestore && (len(prompts) > 1 || (x.session.level != "" && x.session.level != finalLevel)) {
 			promptLevel = finalLevel
 		}
 		if x.result, err = a.prompt(ctx, c, x.session, prompt, promptLevel, answerUpdates(textSink, thoughtSink)); err != nil {
@@ -465,14 +480,20 @@ const acpToolUseRepair = "Your last answer started a tool call but was not valid
 // acpProseToolUseRepair asks a session that wrote a tool call after plain text to write the answer again as one envelope. The model may have meant the call only as an example, so it may also answer with text alone.
 const acpProseToolUseRepair = "Your last answer put a tool call after plain text instead of inside the JSON object, so Claude Code could not run it. Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, with your text in \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
 
-// repairToolUse sends acpToolUseRepair to the session that wrote a malformed tool call and passes the new answer to onText. Like run, it closes the session and releases agy when it fails.
+// repairToolUse sends acpToolUseRepair (or acpProseToolUseRepair) to the session that wrote a malformed tool call and passes the new answer to onText. It runs at low thinking whenever the session's default thought level can be restored on the next turn (or for background requests). Like run, it closes the session and releases agy when it fails.
 func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, malformed *malformedToolUseError, onText func(string)) error {
 	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", "error", malformed.cause)
 	repair := fmt.Sprintf(acpToolUseRepair, malformed.cause)
 	if malformed.afterProse {
 		repair = acpProseToolUseRepair
+	} else if malformed.snippet != "" {
+		repair = fmt.Sprintf(acpToolUseRepair, malformed.cause.Error()+"; near: "+malformed.snippet)
 	}
-	result, err := a.prompt(ctx, x.c, x.session, acpPiece{text: repair}, acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel))), answerText(onText))
+	repairLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
+	if backgroundRequest(req) || (x.session.defaultLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, x.session.defaultLevel)) {
+		repairLevel = acp.SessionConfigValueId("low")
+	}
+	result, err := a.prompt(ctx, x.c, x.session, acpPiece{text: repair}, repairLevel, answerText(onText))
 	if err != nil {
 		x.c.closeSessions([]*acpSession{x.session})
 		x.c.release()
