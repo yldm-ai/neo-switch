@@ -171,7 +171,7 @@ func runFakeACP(mode string) {
 				update(p.sid, "agent_thought_chunk", part)
 			}
 		}
-		if mode == "system-prompt-append" {
+		if mode == "system-prompt-append" || len(p.answer) > 512 {
 			update(p.sid, "agent_message_chunk", p.answer)
 		} else {
 			for _, r := range p.answer {
@@ -544,6 +544,35 @@ func runFakeACP(mode string) {
 					p.answer = fmt.Sprintf(`{"tool_use":{"name":"Bash","input":{"command":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
 				case sessionPrompts[p.sid] == 1:
 					p.answer = `{"text":"Running it.","tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
+				default:
+					p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
+				}
+			case "tool-malformed-large", "tool-malformed-large-unfixable":
+				// Returns a large Write tool call with two distant clusters of unescaped quotes (plus a raw newline and /plan command).
+				// In tool-malformed-large, ephemeral disambiguation prompts return the exact marker IDs to escape.
+				// In tool-malformed-large-unfixable, disambiguation returns {"unfixable":true}.
+				switch {
+				case strings.Contains(text, "<malformed_json_excerpt>"):
+					if mode == "tool-malformed-large-unfixable" {
+						p.answer = `{"unfixable":true}`
+					} else if strings.Contains(text, "alpha") {
+						// Cluster 1: two unescaped quotes around "alpha" in the middle of the string.
+						p.answer = `{"escape":[1,2]}`
+					} else if strings.Contains(text, "中文") {
+						// Cluster 2: two unescaped quotes around "中文" near the end of the string.
+						p.answer = `{"escape":[1,2]}`
+					} else {
+						p.answer = `{"unfixable":true}`
+					}
+				case strings.Contains(text, "was not valid JSON"):
+					p.answer = `{"tool_use":{"name":"Write","input":{"file_path":"rewritten.md","content":"full-rewrite"}}}`
+				case sessionPrompts[p.sid] == 1:
+					pad := strings.Repeat("x", 3000)
+					if mode == "tool-malformed-large-unfixable" {
+						pad = strings.Repeat("x", 20000)
+					}
+					// Include a raw newline before cluster 1, a /plan slash command inside cluster 1, and unescaped quotes around alpha and 中文.
+					p.answer = `{"tool_use":{"name":"Write","input":{"file_path":"doc.md","content":"line1` + "\n" + pad + ` run /plan with "alpha" here ` + pad + ` end "中文" tail"}}}`
 				default:
 					p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
 				}

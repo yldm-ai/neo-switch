@@ -212,10 +212,11 @@ func (a *AntigravityACP) Generate(ctx context.Context, req translate.Request) (*
 		return nil, err
 	}
 	names := answerToolNames(req)
-	parts, exact, err := acpAnswerParts(raw.String(), x.result, names)
+	rawAnswer := raw.String()
+	parts, exact, err := acpAnswerParts(rawAnswer, x.result, names)
 	if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) {
 		raw.Reset()
-		if err := a.repairToolUse(ctx, x, req, malformed, func(text string) { raw.WriteString(text) }); err != nil {
+		if err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, func(text string) { raw.WriteString(text) }); err != nil {
 			return nil, err
 		}
 		parts, exact, err = acpAnswerParts(raw.String(), x.result, names)
@@ -327,15 +328,16 @@ func (a *AntigravityACP) Stream(ctx context.Context, req translate.Request) iter
 					yield(nil, out.err)
 					return
 				}
+				rawAnswer := decoder.raw.String()
 				parts, err := decoder.finish(x.result)
 				if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) && !repaired {
-					// The tool call has not reached Claude Code, so the same session writes it again. Text streamed before it stays shown: the new answer is buffered, and finish delivers only what it adds to that text.
+					// The tool call has not reached Claude Code, so we repair it (via fast tagged-quote escaping for large envelopes or an in-session rewrite). Text streamed before it stays shown: the new answer is buffered, and finish delivers only what it adds to that text.
 					repaired, received = true, false
 					streamed := decoder.emitted.String()
 					decoder = envelopeDecoder{mode: envelopeBuffered, toolNames: names}
 					decoder.emitted.WriteString(streamed)
 					go func(x *acpExchange) {
-						err := a.repairToolUse(ctx, x, req, malformed, pushText)
+						err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText)
 						if err != nil {
 							// repairToolUse already closed the session and released agy, as run does when it fails.
 							x = nil
@@ -480,21 +482,41 @@ const acpToolUseRepair = "Your last answer started a tool call but was not valid
 // acpProseToolUseRepair asks a session that wrote a tool call after plain text to write the answer again as one envelope. The model may have meant the call only as an example, so it may also answer with text alone.
 const acpProseToolUseRepair = "Your last answer put a tool call after plain text instead of inside the JSON object, so Claude Code could not run it. Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, with your text in \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
 
-// repairToolUse sends acpToolUseRepair (or acpProseToolUseRepair) to the session that wrote a malformed tool call and passes the new answer to onText. It runs at low thinking whenever the session's default thought level can be restored on the next turn (or for background requests). Like run, it closes the session and releases agy when it fails.
-func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, malformed *malformedToolUseError, onText func(string)) error {
-	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", "error", malformed.cause)
-	repair := fmt.Sprintf(acpToolUseRepair, malformed.cause)
-	if malformed.afterProse {
-		repair = acpProseToolUseRepair
-	} else if malformed.snippet != "" {
-		repair = fmt.Sprintf(acpToolUseRepair, malformed.cause.Error()+"; near: "+malformed.snippet)
+// repairToolUse recovers a malformed tool call and passes the repaired answer to onText. For large non-truncated JSON syntax errors, it first tries fast tagged-quote disambiguation in an isolated ephemeral session (inserting only backslash bytes while preserving x.result and x.session); otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
+func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, rawAnswer string, names map[string]struct{}, malformed *malformedToolUseError, onText func(string)) error {
+	if canSurgicalQuoteRepair(rawAnswer, malformed) {
+		started := time.Now()
+		if patched, rounds, ok := a.repairMalformedQuotes(ctx, x, rawAnswer, names); ok {
+			acpLogger.Warn("Antigravity malformed tool call repaired via tagged quote escaping", "bytes", len(rawAnswer), "rounds", rounds, "elapsed", time.Since(started).Round(time.Millisecond))
+			onText(patched)
+			return nil
+		} else {
+			acpLogger.Warn("Antigravity tagged quote repair did not resolve malformed tool call; checking fallback", "bytes", len(rawAnswer), "rounds", rounds, "elapsed", time.Since(started).Round(time.Millisecond), "error", malformed.cause)
+		}
+		if len(rawAnswer) >= largeRewriteGuardBytes {
+			if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) < largeRewriteMinRemaining {
+				acpLogger.Warn("Skipping full tool-call rewrite because remaining timeout budget is too small", "bytes", len(rawAnswer), "remaining", time.Until(deadline).Round(time.Second))
+				x.c.closeSessions([]*acpSession{x.session})
+				x.c.release()
+				return &translate.RetryableError{Message: "Antigravity returned a large malformed tool call and not enough time remained to rewrite it. Retrying."}
+			}
+		}
 	}
+	started := time.Now()
 	repairLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
 	if backgroundRequest(req) || (x.session.defaultLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, x.session.defaultLevel)) {
 		repairLevel = acp.SessionConfigValueId("low")
 	}
+	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", "bytes", len(rawAnswer), "level", repairLevel, "error", malformed.cause)
+	repair := fmt.Sprintf(acpToolUseRepair, malformed.cause)
+	if malformed.afterProse {
+		repair = acpProseToolUseRepair
+	} else if malformed.snippet != "" {
+		repair = fmt.Sprintf(acpToolUseRepair, malformed.cause.Error()+"; near: "+agyCommands.text(malformed.snippet))
+	}
 	result, err := a.prompt(ctx, x.c, x.session, acpPiece{text: repair}, repairLevel, answerText(onText))
 	if err != nil {
+		acpLogger.Warn("Antigravity malformed tool-call rewrite failed", "bytes", len(rawAnswer), "level", repairLevel, "elapsed", time.Since(started).Round(time.Millisecond))
 		x.c.closeSessions([]*acpSession{x.session})
 		x.c.release()
 		return err
