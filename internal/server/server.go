@@ -20,7 +20,7 @@ import (
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
-// upstreamTimeout bounds one Gemini call. It matches Claude Code's default API timeout (10 minutes): long agent turns that write large files legitimately run for several minutes.
+// upstreamTimeout bounds how long one request waits for its answer. It matches Claude Code's default API timeout (10 minutes): long agent turns that write large files legitimately run for several minutes. The Antigravity backend keeps writing an answer past it for a while, so Claude Code's retry of the request continues that answer instead of starting over (provider.acpTurn).
 const upstreamTimeout = 10 * time.Minute
 
 var (
@@ -274,7 +274,7 @@ func upstreamStatus(err error) (int, string, string) {
 		return http.StatusBadGateway, "api_error", translationErr.Error()
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return http.StatusGatewayTimeout, "api_error", fmt.Sprintf("The model did not answer within %d minutes. Try again.", int(upstreamTimeout.Minutes()))
+		return http.StatusGatewayTimeout, "api_error", fmt.Sprintf("The model did not answer within %d minutes. With Antigravity, a retry of the same request continues the answer still being written. If this keeps happening, ask for the work in smaller steps, or run /neoswitch:off to continue this session on Claude.", int(upstreamTimeout.Minutes()))
 	}
 	return http.StatusBadGateway, "api_error", "NeoSwitch could not get an answer from the model: " + err.Error()
 }

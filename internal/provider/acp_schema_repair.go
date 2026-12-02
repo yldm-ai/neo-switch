@@ -1,0 +1,288 @@
+package provider
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode"
+
+	"google.golang.org/genai"
+
+	"github.com/yldm-ai/neo-switch/internal/translate"
+)
+
+// Escaping stray quotes by the tool's parameters.
+//
+// A model writing a long document into a tool call by hand leaves some of its double quotes unescaped: a 100 KB design document holds 38-226 of them, and on 2026-12-02 every one of 27 malformed tool calls in a 2.5-hour loop failed this way ("invalid character X after object key:value pair"). Asking a model which quotes are literal costs a call per cluster (tagged-quote repair stops after 6), and asking for the whole call again costs as long as writing it.
+//
+// The tool's input schema settles it without a model. Where a string value ends is known from what follows it: the next parameter of the tool that has not appeared yet (`", "replace_all":`), or, for the last parameter, the end of the envelope. Every unescaped quote between a value's opening quote and that end is text, so it is escaped. The result is used only when that end is unambiguous and the repaired call has exactly the parameters the schema allows, its required ones, and values of the declared types; otherwise the existing repairs run.
+
+// toolShape is what a tool's input schema says about its top-level parameters.
+type toolShape struct {
+	// types maps each parameter to its JSON Schema type, "" when the schema names none.
+	types    map[string]string
+	required []string
+}
+
+// answerToolShapes are the shapes of the tools the model may call in this request.
+func answerToolShapes(req translate.Request) map[string]toolShape {
+	names := answerToolNames(req)
+	if len(names) == 0 {
+		return nil
+	}
+	shapes := make(map[string]toolShape)
+	for _, tool := range req.Config.Tools {
+		if tool == nil {
+			continue
+		}
+		for _, decl := range tool.FunctionDeclarations {
+			if decl == nil {
+				continue
+			}
+			if _, ok := names[decl.Name]; !ok {
+				continue
+			}
+			schema, _ := decl.ParametersJsonSchema.(map[string]any)
+			properties, _ := schema["properties"].(map[string]any)
+			if len(properties) == 0 {
+				continue
+			}
+			shape := toolShape{types: make(map[string]string, len(properties))}
+			for name, property := range properties {
+				kind, _ := property.(map[string]any)["type"].(string)
+				shape.types[name] = kind
+			}
+			for _, name := range jsonStringList(schema["required"]) {
+				shape.required = append(shape.required, name)
+			}
+			shapes[decl.Name] = shape
+		}
+	}
+	return shapes
+}
+
+func jsonStringList(value any) []string {
+	items, _ := value.([]any)
+	var out []string
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+var (
+	// schemaToolUseHead is the start of an envelope with one tool call, up to the opening brace of its input; an optional text before it must be a valid JSON string.
+	schemaToolUseHead = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_use"\s*:\s*\{\s*"name"\s*:\s*"([^"\\]+)"\s*,\s*"input"\s*:\s*\{`)
+	// schemaToolUseTail closes the input, the call and the envelope.
+	schemaToolUseTail = regexp.MustCompile(`\}\s*\}\s*\}\s*$`)
+	// schemaKey is a parameter name and its colon.
+	schemaKey = regexp.MustCompile(`^"([^"\\]+)"\s*:\s*`)
+)
+
+// escapeStrayQuotesBySchema returns rawAnswer with the stray quotes in its one tool call escaped, and how many it escaped. ok is false, with the reason, when the answer is not such a call or the ends of its values are not certain.
+func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape) (patched string, escaped int, reason string, ok bool) {
+	if malformed == nil || malformed.afterProse || errors.Is(malformed.cause, io.ErrUnexpectedEOF) {
+		return "", 0, "not a complete tool call", false
+	}
+	clean := strings.TrimSpace(stripCodeFence(rawAnswer))
+	head := schemaToolUseHead.FindStringSubmatchIndex(clean)
+	if head == nil {
+		return "", 0, "not one tool_use envelope", false
+	}
+	name := clean[head[2]:head[3]]
+	shape, known := shapes[name]
+	if !known {
+		return "", 0, "tool has no parameter schema", false
+	}
+	tail := schemaToolUseTail.FindStringIndex(clean[head[1]:])
+	if tail == nil {
+		return "", 0, "envelope does not end after the input", false
+	}
+	body := clean[head[1] : head[1]+tail[0]]
+	var out strings.Builder
+	out.WriteString(clean[:head[1]])
+	var seen []string
+	pos := 0
+	skipSpace := func() {
+		for pos < len(body) && unicode.IsSpace(rune(body[pos])) {
+			out.WriteByte(body[pos])
+			pos++
+		}
+	}
+	for {
+		skipSpace()
+		if pos == len(body) {
+			break
+		}
+		if len(seen) > 0 {
+			if body[pos] != ',' {
+				return "", 0, "unexpected text between parameters", false
+			}
+			out.WriteByte(',')
+			pos++
+			skipSpace()
+		}
+		key := schemaKey.FindStringSubmatchIndex(body[pos:])
+		if key == nil {
+			return "", 0, "parameter name expected", false
+		}
+		param := body[pos+key[2] : pos+key[3]]
+		if _, declared := shape.types[param]; !declared || slices.Contains(seen, param) {
+			return "", 0, "parameter not in the schema or repeated", false
+		}
+		seen = append(seen, param)
+		out.WriteString(body[pos : pos+key[1]])
+		pos += key[1]
+		if pos == len(body) {
+			return "", 0, "parameter without a value", false
+		}
+		if body[pos] != '"' {
+			// Not a string: it must already be valid JSON.
+			decoder := json.NewDecoder(strings.NewReader(body[pos:]))
+			var value json.RawMessage
+			if err := decoder.Decode(&value); err != nil {
+				return "", 0, "non-string value is not valid JSON", false
+			}
+			n := int(decoder.InputOffset())
+			out.WriteString(body[pos : pos+n])
+			pos += n
+			continue
+		}
+		start := pos + 1
+		end, endReason := stringValueEnd(body, start, shape, seen)
+		if end < 0 {
+			return "", 0, endReason, false
+		}
+		value, n := escapeUnescapedQuotes(body[start:end])
+		escaped += n
+		out.WriteByte('"')
+		out.WriteString(value)
+		out.WriteByte('"')
+		pos = end + 1
+	}
+	if escaped == 0 {
+		return "", 0, "no stray quote found", false
+	}
+	out.WriteString(clean[head[1]+tail[0]:])
+	patched = out.String()
+	if reason := checkRepairedCall(patched, name, shape, seen); reason != "" {
+		return "", 0, reason, false
+	}
+	return patched, escaped, "", true
+}
+
+// stringValueEnd returns the index in body of the quote that ends the string value starting at start: the first one followed by a parameter of the tool not seen yet (`", "replace_all":`), or, when none follows, the last quote of body. It returns -1 and the reason when the end is not certain: when such a parameter follows twice (one of the two is text), or when the value could end either way. A command ending the call that holds the text `","description":"` reads as a shorter command plus a description just as well, and running the wrong command is worse than any repair failing.
+func stringValueEnd(body string, start int, shape toolShape, seen []string) (int, string) {
+	rest := body[start:]
+	end := -1
+	for param := range shape.types {
+		if slices.Contains(seen, param) {
+			continue
+		}
+		next := regexp.MustCompile(`"\s*,\s*"` + regexp.QuoteMeta(param) + `"\s*:`)
+		var at []int
+		for _, match := range next.FindAllStringIndex(rest, -1) {
+			if isUnescapedQuote(rest, match[0]) {
+				at = append(at, match[0])
+			}
+		}
+		if len(at) > 1 {
+			return -1, "a parameter follows twice"
+		}
+		if len(at) == 1 && (end < 0 || at[0] < end) {
+			end = at[0]
+		}
+	}
+	trimmed := strings.TrimRightFunc(rest, unicode.IsSpace)
+	endsBody := trimmed != "" && trimmed[len(trimmed)-1] == '"' && isUnescapedQuote(trimmed, len(trimmed)-1)
+	switch {
+	case end >= 0:
+		if endsBody && hasAll(seen, shape.required) {
+			return -1, "the value could also be the last one"
+		}
+		return start + end, ""
+	case !endsBody:
+		return -1, "the last value does not end with a quote"
+	}
+	return start + len(trimmed) - 1, ""
+}
+
+func hasAll(seen, required []string) bool {
+	for _, param := range required {
+		if !slices.Contains(seen, param) {
+			return false
+		}
+	}
+	return true
+}
+
+// escapeUnescapedQuotes puts a backslash before every double quote in s that has none.
+func escapeUnescapedQuotes(s string) (string, int) {
+	var out strings.Builder
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '"' && isUnescapedQuote(s, i) {
+			out.WriteByte('\\')
+			n++
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String(), n
+}
+
+// checkRepairedCall returns why patched is not a valid call of the tool with exactly the parameters seen, or "".
+func checkRepairedCall(patched, name string, shape toolShape, seen []string) string {
+	parts, _, err := parseAnswer(patched)
+	if err != nil {
+		return "still not valid JSON"
+	}
+	var call *genai.FunctionCall
+	for _, part := range parts {
+		if part.FunctionCall != nil {
+			if call != nil {
+				return "more than one call"
+			}
+			call = part.FunctionCall
+		}
+	}
+	if call == nil || call.Name != name || len(call.Args) != len(seen) {
+		return "the call changed shape"
+	}
+	for _, param := range shape.required {
+		if _, ok := call.Args[param]; !ok {
+			return "a required parameter is missing"
+		}
+	}
+	for param, value := range call.Args {
+		if !jsonTypeMatches(shape.types[param], value) {
+			return "a value has the wrong type"
+		}
+	}
+	return ""
+}
+
+func jsonTypeMatches(kind string, value any) bool {
+	switch kind {
+	case "string":
+		_, ok := value.(string)
+		return ok
+	case "boolean":
+		_, ok := value.(bool)
+		return ok
+	case "number", "integer":
+		_, ok := value.(float64)
+		return ok
+	case "array":
+		_, ok := value.([]any)
+		return ok
+	case "object":
+		_, ok := value.(map[string]any)
+		return ok
+	}
+	return true
+}

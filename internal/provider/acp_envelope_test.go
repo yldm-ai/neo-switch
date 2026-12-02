@@ -634,12 +634,17 @@ func TestACPStreamDropsSessionWhenRepairedAnswerOmitsStreamedText(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Fresh session starts with prompt 1, which in this fake mode triggers a malformed tool call and repairs at prompt 2 on a NEW session ID.
-	parts2 := resp2.Candidates[0].Content.Parts
-	if len(parts2) != 1 || parts2[0].FunctionCall == nil {
-		t.Fatalf("turn2 parts=%#v", parts2)
+	// Fresh session starts with prompt 1, which in this fake mode triggers a malformed tool call and repairs at prompt 2 on a NEW session ID. Generate delivers what Stream would: the text sent before the repair, then the call.
+	var call2 *genai.FunctionCall
+	for _, part := range resp2.Candidates[0].Content.Parts {
+		if part.FunctionCall != nil {
+			call2 = part.FunctionCall
+		}
 	}
-	sid2 := strings.Fields(parts2[0].FunctionCall.Args["command"].(string))[0]
+	if call2 == nil {
+		t.Fatalf("turn2 parts=%#v", resp2.Candidates[0].Content.Parts)
+	}
+	sid2 := strings.Fields(call2.Args["command"].(string))[0]
 	if sid2 == sid1 {
 		t.Fatalf("session %s was reused despite omitted streamed text", sid1)
 	}

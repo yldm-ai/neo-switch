@@ -89,7 +89,7 @@ On Vertex AI the system instruction and tools are counted natively. The Gemini D
 | Gemini 429 | `429 rate_limit_error` |
 | Gemini 503 | `529 overloaded_error` |
 | other Gemini 5xx | same status, `api_error` |
-| no response within 10 minutes | `504 api_error` |
+| no response within 10 minutes | `504 api_error`; with Antigravity, Claude Code's retry of the request continues the answer still being written |
 | network failure, unusable response | `502 api_error` |
 
 - Missing credentials fail at startup.

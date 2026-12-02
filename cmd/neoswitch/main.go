@@ -338,6 +338,7 @@ Environment:
   CLAUDE_CLI_PATH      Claude executable (default: claude)
   ANTIGRAVITY_CLI_PATH  Antigravity executable (default: agy on PATH, then ~/.local/bin/agy)
   NEOSWITCH_SAFEGUARD  set to off/0/false to disable built-in Auto Mode safety checks
+  NEOSWITCH_RETRY_PICKUP  set to off/0/false to end each Antigravity answer with its request instead of letting Claude Code's retry continue it
   NEOSWITCH_SAFEGUARD_MODEL  Antigravity model for Auto Mode safety checks (default: background model, or GEMINI_MODEL)
   NEOSWITCH_LISTEN     serve listen address (default: 127.0.0.1:8080)
   NEOSWITCH_AUTH_TOKEN token for standalone serve, required off loopback

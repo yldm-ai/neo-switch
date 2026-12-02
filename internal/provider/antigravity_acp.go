@@ -43,6 +43,11 @@ type AntigravityACP struct {
 	mu   sync.Mutex
 	conn *acpConn
 
+	// turns are the answers a retry of their request can still join (see acpTurn); turnGrace is how long one is kept with no request waiting, 0 to end each answer with its request.
+	turnsMu   sync.Mutex
+	turns     map[[32]byte]*acpTurn
+	turnGrace time.Duration
+
 	// unguarded is set for good once agy ran a tool without the tool guard (acp_guard.go): every later request is refused.
 	unguarded atomic.Bool
 
@@ -112,7 +117,7 @@ func NewAntigravityACPFromEnv(ctx context.Context) (*AntigravityACP, error) {
 		model = DefaultModel
 	}
 	bg, bgExplicit := backgroundModelConfig(model)
-	return &AntigravityACP{path: path, agent: agent, model: model, background: bg, backgroundExplicit: bgExplicit, cwd: cwd}, nil
+	return &AntigravityACP{path: path, agent: agent, model: model, background: bg, backgroundExplicit: bgExplicit, cwd: cwd, turnGrace: turnGraceFromEnv()}, nil
 }
 
 func (a *AntigravityACP) Model() string { return a.model }
@@ -190,6 +195,7 @@ func (a *AntigravityACP) ListModels(ctx context.Context) ([]string, error) {
 }
 
 func (a *AntigravityACP) Close() error {
+	a.dropTurns()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.conn == nil {
@@ -200,42 +206,25 @@ func (a *AntigravityACP) Close() error {
 	return err
 }
 
-// Generate runs one request and returns the complete answer.
+// Generate runs one request and returns the complete answer. It waits for the request's turn (see acpTurn), which a retry of the same request joins.
 func (a *AntigravityACP) Generate(ctx context.Context, req translate.Request) (*genai.GenerateContentResponse, error) {
-	var raw, thoughts strings.Builder
-	var onThought func(string)
-	if req.IncludeThoughts {
-		onThought = func(text string) { thoughts.WriteString(text) }
-	}
-	x, err := a.run(ctx, req, func(text string) { raw.WriteString(text) }, onThought)
+	t := a.attachTurn(ctx, req)
+	var events []turnEvent
+	final, err, _ := awaitTurn(ctx, t, func(event turnEvent) bool {
+		events = append(events, event)
+		return true
+	})
 	if err != nil {
+		a.detachTurn(t)
+		if !t.shared {
+			// A request nobody can retry into ends its answer in agy before returning, as a plain call would.
+			<-t.stopped
+		}
 		return nil, err
 	}
-	names := answerToolNames(req)
-	rawAnswer := raw.String()
-	parts, exact, err := acpAnswerParts(rawAnswer, x.result, names)
-	if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) {
-		raw.Reset()
-		if err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, func(text string) { raw.WriteString(text) }); err != nil {
-			return nil, err
-		}
-		parts, exact, err = acpAnswerParts(raw.String(), x.result, names)
-		err = secondMalformed(err)
-		x.session.consecutiveRepairs++
-		if x.session.consecutiveRepairs >= 2 {
-			exact = false
-		}
-	} else if err == nil {
-		x.session.consecutiveRepairs = 0
-	}
-	x.end(parts, exact && err == nil)
-	if err != nil {
-		return nil, err
-	}
-	if thoughts.Len() > 0 {
-		parts = append([]*genai.Part{{Text: thoughts.String(), Thought: true}}, parts...)
-	}
-	resp := acpFinalResponse(parts, x.result)
+	t.delivered()
+	a.detachTurn(t)
+	resp := mergedAnswer(events, final)
 	if resp.UsageMetadata == nil {
 		estimate, _ := a.CountTokens(ctx, req)
 		resp.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: int32(estimate)}
@@ -243,133 +232,33 @@ func (a *AntigravityACP) Generate(ctx context.Context, req translate.Request) (*
 	return resp, nil
 }
 
-// Stream relays the answer while agy generates it. Text answers are decoded out of the {"text": ...} envelope incrementally; tool calls are delivered whole in the final chunk, which also carries the finish reason and usage. The session is kept for the conversation's next request only once Claude Code has taken that final chunk.
+// Stream relays the answer while agy generates it. Text answers are decoded out of the {"text": ...} envelope incrementally; tool calls are delivered whole in the final chunk, which also carries the finish reason and usage. The session is kept for the conversation's next request only once Claude Code has taken that final chunk. A retry of the same request joins the request's turn (see acpTurn) and receives the answer from its start.
 //
 // ACP reports usage only when the prompt ends, but Claude Code sizes its context from the input tokens in message_start, which the first chunk becomes. That chunk therefore carries the prompt-size estimate; the final chunk carries agy's exact count.
 func (a *AntigravityACP) Stream(ctx context.Context, req translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
 	return func(yield func(*genai.GenerateContentResponse, error) bool) {
 		estimate, _ := a.CountTokens(ctx, req)
 		firstUsage := &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: int32(estimate)}
-		// Ending the iteration early (Claude Code disconnected) cancels the prompt in agy.
-		ctx, cancel := context.WithCancel(ctx)
-		queue := newChunkQueue[acpChunk]()
-		pushText := func(text string) { queue.push(acpChunk{text: text}) }
-		type outcome struct {
-			x   *acpExchange
-			err error
+		t := a.attachTurn(ctx, req)
+		defer a.detachTurn(t)
+		final, err, ok := awaitTurn(ctx, t, func(event turnEvent) bool {
+			chunk := acpTextChunk(event.text, firstUsage)
+			if event.thought {
+				chunk = acpThoughtChunk(event.text, firstUsage)
+			}
+			firstUsage = nil
+			return yield(chunk, nil)
+		})
+		if !ok {
+			return
 		}
-		done := make(chan outcome, 1)
-		go func() {
-			var onThought func(string)
-			if req.IncludeThoughts {
-				onThought = func(text string) { queue.push(acpChunk{thought: true, text: text}) }
-			}
-			x, err := a.run(ctx, req, pushText, onThought)
-			done <- outcome{x, err}
-		}()
-		var (
-			received bool
-			x        *acpExchange
-			// repaired is set once the session was asked to write a malformed tool call again.
-			repaired bool
-		)
-		defer func() {
-			cancel()
-			switch {
-			case !received:
-				// The request is still running; its session is closed once it ends.
-				go func() {
-					if out := <-done; out.x != nil {
-						out.x.end(nil, false)
-					}
-				}()
-			case x != nil:
-				x.end(nil, false)
-			}
-		}()
-		names := answerToolNames(req)
-		decoder := envelopeDecoder{toolNames: names}
-		relay := func() bool {
-			for _, chunk := range queue.drain() {
-				if chunk.thought {
-					if chunk.text == "" {
-						continue
-					}
-					if !yield(acpThoughtChunk(chunk.text, firstUsage), nil) {
-						return false
-					}
-					firstUsage = nil
-					continue
-				}
-				delta := decoder.feed(chunk.text)
-				if delta == "" {
-					continue
-				}
-				if !yield(acpTextChunk(delta, firstUsage), nil) {
-					return false
-				}
-				firstUsage = nil
-			}
-			return true
+		if err != nil {
+			yield(nil, err)
+			return
 		}
-		for {
-			select {
-			case <-queue.ready:
-				if !relay() {
-					return
-				}
-			case out := <-done:
-				received, x = true, out.x
-				// Every chunk is queued before the prompt returns, so draining here loses nothing.
-				if !relay() {
-					return
-				}
-				if out.err != nil {
-					yield(nil, out.err)
-					return
-				}
-				rawAnswer := decoder.raw.String()
-				parts, err := decoder.finish(x.result)
-				if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) && !repaired {
-					// The tool call has not reached Claude Code, so we repair it (via fast tagged-quote escaping for large envelopes or an in-session rewrite). Text streamed before it stays shown: the new answer is buffered, and finish delivers only what it adds to that text.
-					repaired, received = true, false
-					streamed := decoder.emitted.String()
-					decoder = envelopeDecoder{mode: envelopeBuffered, toolNames: names}
-					decoder.emitted.WriteString(streamed)
-					go func(x *acpExchange) {
-						err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText)
-						if err != nil {
-							// repairToolUse already closed the session and released agy, as run does when it fails.
-							x = nil
-						}
-						done <- outcome{x, err}
-					}(x)
-					x = nil
-					continue
-				}
-				if repaired {
-					err = secondMalformed(err)
-					x.session.consecutiveRepairs++
-					if x.session.consecutiveRepairs >= 2 {
-						decoder.exact = false
-					}
-				} else if err == nil {
-					x.session.consecutiveRepairs = 0
-				}
-				if err != nil {
-					yield(nil, err)
-					return
-				}
-				final := acpFinalResponse(parts, x.result)
-				if final.UsageMetadata == nil {
-					// No streamed chunk and no usage from agy: keep the estimate rather than report zero.
-					final.UsageMetadata = firstUsage
-				}
-				delivered := yield(final, nil)
-				x.end(decoder.answer, decoder.exact && delivered)
-				x = nil
-				return
-			}
+		// No streamed chunk and no usage from agy: keep the estimate rather than report zero.
+		if yield(withUsage(final, firstUsage), nil) {
+			t.delivered()
 		}
 	}
 }
@@ -482,8 +371,16 @@ const acpToolUseRepair = "Your last answer started a tool call but was not valid
 // acpProseToolUseRepair asks a session that wrote a tool call after plain text to write the answer again as one envelope. The model may have meant the call only as an example, so it may also answer with text alone.
 const acpProseToolUseRepair = "Your last answer put a tool call after plain text instead of inside the JSON object, so Claude Code could not run it. Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, with your text in \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
 
-// repairToolUse recovers a malformed tool call and passes the repaired answer to onText. For large non-truncated JSON syntax errors, it first tries fast tagged-quote disambiguation in an isolated ephemeral session (inserting only backslash bytes while preserving x.result and x.session); otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
+// repairToolUse recovers a malformed tool call and passes the repaired answer to onText. Stray quotes whose place the tool's parameters settle are escaped first, with no model (acp_schema_repair.go). For large non-truncated JSON syntax errors, it first tries fast tagged-quote disambiguation in an isolated ephemeral session (inserting only backslash bytes while preserving x.result and x.session); otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
 func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, rawAnswer string, names map[string]struct{}, malformed *malformedToolUseError, onText func(string)) error {
+	if patched, escaped, reason, ok := escapeStrayQuotesBySchema(rawAnswer, malformed, answerToolShapes(req)); ok {
+		acpLogger.Warn("Antigravity left quotes unescaped in a tool call; escaped them by the tool's parameters", "bytes", len(rawAnswer), "quotes", escaped)
+		onText(patched)
+		return nil
+	} else if len(rawAnswer) >= quoteRepairMinBytes {
+		// A large call these rules cannot settle goes to the model repairs below; how often this happens decides whether a raw-block format for long values is worth adding.
+		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", "bytes", len(rawAnswer), "reason", reason)
+	}
 	if canSurgicalQuoteRepair(rawAnswer, malformed) {
 		started := time.Now()
 		if patched, rounds, ok := a.repairMalformedQuotes(ctx, x, rawAnswer, names); ok {
@@ -765,7 +662,7 @@ func (w *errorLineWatch) text() string {
 	return w.answer.String()
 }
 
-// requestError turns a failed ACP call into the error the proxy reports. A context error is returned as such so the server maps a deadline to 504. When a deadline passes while agy has produced no output for any session in acpStuckAfter, agy is treated as stuck and restarted, so one wedged process cannot fail every later request. A slow request on a working agy only cancels its own session.
+// requestError turns a failed ACP call into the error the proxy reports. A context error is returned as such so the server maps a deadline to 504. When a deadline passes, or an answer is cancelled because no request waits for it anymore, while agy has produced no output for any session in acpStuckAfter, agy is treated as stuck and restarted, so one wedged process cannot fail every later request. A slow request on a working agy only cancels its own session.
 //
 // Other failures reach Claude Code as plain sentences: the JSON-RPC error agy sent goes to the daemon log only. An agy that exited or asks for authentication cannot answer any request, so it is reported as unavailable, which Claude Code does not retry.
 func (a *AntigravityACP) requestError(ctx context.Context, c *acpConn, action string, err error) error {
@@ -781,7 +678,7 @@ func (a *AntigravityACP) requestErrorFor(ctx context.Context, c *acpConn, model,
 	default:
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		if errors.Is(ctxErr, context.DeadlineExceeded) && c.quietFor(acpStuckAfter) {
+		if (errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(context.Cause(ctx), errTurnAbandoned)) && c.quietFor(acpStuckAfter) {
 			a.discard(c)
 		}
 		return fmt.Errorf("%s: %w", action, ctxErr)
