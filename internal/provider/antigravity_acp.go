@@ -803,7 +803,7 @@ func (a *AntigravityACP) requestErrorFor(ctx context.Context, c *acpConn, model,
 
 // agy reports why Google refused a request in the text of its JSON-RPC error. These patterns sort the reasons Claude Code must handle differently: a used-up quota, which retrying cannot fix; a rate limit, which passes; a conversation too long for the model, which compaction fixes.
 var (
-	agyQuotaPattern     = regexp.MustCompile(`(?i)exhausted your quota|quota (?:has been |was )?exceeded|exceeded your (?:current )?quota|out of credits|usage limit reached|insufficient credits`)
+	agyQuotaPattern     = regexp.MustCompile(`(?i)exhausted your quota|quota (?:has been |was )?exceeded|exceeded your (?:current )?quota|out of credits|usage limit reached|insufficient credits|quota reached`)
 	agyRateLimitPattern = regexp.MustCompile(`(?i)resource[_ ]exhausted|rate[ _-]?limit|too many requests|\b429\b`)
 	agyTooLongPattern   = regexp.MustCompile(`(?i)prompt is too long|too many tokens|context (?:window|length)|input token count .*exceeds|exceeds the maximum`)
 )
@@ -839,18 +839,27 @@ func refusalFor(reasons []string, model string) error {
 // agyErrorMark opens agy's error line; a chunk may end inside its bytes.
 const agyErrorMark = "⚠"
 
-var agyErrorAnswer = regexp.MustCompile(`(?s)^⚠\x{FE0F}?\s*(.*?\(code (\d{3})\).*)$`)
+var (
+	agyErrorAnswer = regexp.MustCompile(`(?s)^⚠\x{FE0F}?\s*(.+)$`)
+	agyErrorCode   = regexp.MustCompile(`\(code (\d{3})\)`)
+)
 
 // agyAnswerError returns the error an answer made of agy's error line stands for, or nil for any other answer. The reason is classified like a JSON-RPC error first, and the HTTP code agy names decides the rest. A rate limit is marked as already retried, because agy retried the turn before writing the line.
+// Not every line names a code: a used-up plan quota reads "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 36m46s." (agy, 2026-12-02), so a line without one counts only when its words are a known refusal; any other answer that starts with the sign is the model's.
 func agyAnswerError(answer, model string) error {
 	match := agyErrorAnswer.FindStringSubmatch(strings.TrimSpace(answer))
 	if match == nil {
 		return nil
 	}
 	reason := shorten(strings.TrimSpace(match[1]), 300)
-	acpLogger.Warn("Antigravity answered with an error instead of an answer", "reason", reason)
-	code, _ := strconv.Atoi(match[2])
 	classified := refusalFor([]string{reason}, model)
+	code := 0
+	if codeMatch := agyErrorCode.FindStringSubmatch(reason); codeMatch != nil {
+		code, _ = strconv.Atoi(codeMatch[1])
+	} else if classified == nil {
+		return nil
+	}
+	acpLogger.Warn("Antigravity answered with an error instead of an answer", "reason", reason)
 	var rateLimited *translate.RateLimitError
 	if errors.As(classified, &rateLimited) || classified == nil && code == http.StatusTooManyRequests {
 		// agy writes this line only after retrying the turn itself for about two minutes (2m19s-2m21s in three refusals on 2026-11-27, while small requests went through), so Claude Code's own ten retries would keep the user waiting some twenty minutes for the same refusal.

@@ -594,6 +594,8 @@ func runFakeACP(mode string) {
 				p.answer = ""
 			case "agy-error-429":
 				p.answer = "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
+			case "agy-error-quota":
+				p.answer = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 36m46s.\n"
 			case "warning-text":
 				p.answer = "⚠ This answer ignored the envelope."
 			}
