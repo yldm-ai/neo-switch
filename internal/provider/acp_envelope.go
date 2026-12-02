@@ -28,7 +28,7 @@ const acpPromptBudget = 150_000
 // acpAnswerInstructions open the prompt the model answers, or are the session system prompt when agy advertises _meta.antigravity.systemPrompt.append. agy keeps the start of a prompt, so they come first.
 //
 // They are the only text NeoSwitch puts in the session system prompt. Claude Code's own system instructions and tool definitions always travel in the prompt: Antigravity refuses any turn whose system prompt carries a line Claude Code identifies itself with (its billing header, "You are Claude Code, Anthropic's official CLI for Claude.", the Agent SDK identity line), answering a 429 "Resource has been exhausted (e.g. check quota)" however much quota is left, while the same text in the prompt passes (agy 1.5.18, 2026-11-27). NeoSwitch neither removes nor rewrites those lines.
-const acpAnswerInstructions = "Act as the language model for Claude Code. " + ModelIdentity + " Return exactly one JSON object and no markdown. For a normal answer use {\"text\":\"...\"}. To invoke one or more of the supplied Claude Code tools use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} (include multiple entries to run independent tools in parallel, or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}} for a single call, optionally with \"text\"). Escape literal backslashes inside JSON strings as \\\\. Do not use ACP tools, edit files, or run commands yourself.\n\n"
+const acpAnswerInstructions = "Act as the language model for Claude Code. " + ModelIdentity + " Return exactly one JSON object and no markdown. For a normal answer use {\"text\":\"...\"}. To invoke one or more of the supplied Claude Code tools use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} (include multiple entries to run independent tools in parallel, or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}} for a single call, optionally with \"text\"). Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\. Do not use ACP tools, edit files, or run commands yourself.\n\n"
 
 // acpPiece is prompt text with the images that belong to it.
 type acpPiece struct {
@@ -262,6 +262,8 @@ var errEmptyACPAnswer = errors.New("Antigravity ACP returned an empty response")
 type malformedToolUseError struct {
 	cause      error
 	afterProse bool
+	// snippet is a short slice around a JSON syntax error offset sent only to the same session's repair prompt; never included in Error() or logs.
+	snippet string
 }
 
 func (e *malformedToolUseError) Error() string {
@@ -340,7 +342,7 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 		var err error
 		envelopes, complete, err = decodeEnvelopes(repaired)
 		if len(envelopes) == 0 && (toolUseStart.MatchString(clean) || toolUseStart.MatchString(repaired)) {
-			return nil, false, &malformedToolUseError{cause: err}
+			return nil, false, &malformedToolUseError{cause: err, snippet: syntaxErrorSnippet(repaired, err)}
 		}
 	}
 	if len(envelopes) == 0 && textEnvelopePrefix.MatchString(clean) {
@@ -893,7 +895,7 @@ func decodeJSONStringBody(body string) (string, error) {
 	return text, err
 }
 
-// finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope.
+// finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope matching any text already streamed to Claude Code.
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
 	parts, exact, err := acpAnswerParts(d.raw.String(), result, d.toolNames)
 	d.answer, d.exact = parts, exact
@@ -902,14 +904,50 @@ func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, erro
 	}
 	emitted := d.emitted.String()
 	var rest []*genai.Part
+	matched := false
 	for _, part := range parts {
 		if part.FunctionCall != nil {
 			rest = append(rest, part)
 			continue
 		}
-		if tail, ok := strings.CutPrefix(part.Text, emitted); ok && tail != "" {
-			rest = append(rest, &genai.Part{Text: tail})
+		if tail, ok := strings.CutPrefix(part.Text, emitted); ok {
+			matched = true
+			if tail != "" {
+				rest = append(rest, &genai.Part{Text: tail})
+			}
 		}
 	}
+	if !matched {
+		d.exact = false
+	}
 	return rest, nil
+}
+
+// syntaxErrorSnippet returns a short, UTF-8-safe excerpt around a *json.SyntaxError offset so the same session can locate a bad quote quickly during low-thinking repair. Returns "" for other errors.
+func syntaxErrorSnippet(s string, err error) string {
+	var syn *json.SyntaxError
+	if !errors.As(err, &syn) || syn.Offset <= 0 || len(s) == 0 {
+		return ""
+	}
+	off := int(syn.Offset)
+	if off > len(s) {
+		off = len(s)
+	}
+	const radius = 40
+	start := max(0, off-radius)
+	for start < off && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	end := min(len(s), off+radius)
+	for end < len(s) && !utf8.RuneStart(s[end]) {
+		end++
+	}
+	excerpt := strings.NewReplacer("\n", `\n`, "\r", `\r`, "\t", `\t`).Replace(s[start:end])
+	if start > 0 {
+		excerpt = "..." + excerpt
+	}
+	if end < len(s) {
+		excerpt += "..."
+	}
+	return excerpt
 }
