@@ -331,8 +331,13 @@ func decodeRawToolCalls(raw json.RawMessage) ([]acpToolCall, error) {
 
 // parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object or non-JSON answers are likewise not exact.
 func parseAnswer(raw string) ([]*genai.Part, bool, error) {
+	parts, exact, _, err := parseAnswerDetail(raw)
+	return parts, exact, err
+}
+
+func parseAnswerDetail(raw string) ([]*genai.Part, bool, string, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, false, errEmptyACPAnswer
+		return nil, false, "", errEmptyACPAnswer
 	}
 	clean := stripCodeFence(raw)
 	envelopes, complete, _ := decodeEnvelopes(clean)
@@ -342,24 +347,30 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 		var err error
 		envelopes, complete, err = decodeEnvelopes(repaired)
 		if len(envelopes) == 0 && (toolUseStart.MatchString(clean) || toolUseStart.MatchString(repaired)) {
-			return nil, false, &malformedToolUseError{cause: err, snippet: syntaxErrorSnippet(repaired, err)}
+			return nil, false, "", &malformedToolUseError{cause: err, snippet: syntaxErrorSnippet(repaired, err)}
 		}
 	}
 	if len(envelopes) == 0 && textEnvelopePrefix.MatchString(clean) {
 		if toolKeyAfterText.MatchString(clean) {
 			// The text before a tool call holds an unescaped quote; only the model can tell where its tool call starts.
-			return nil, false, &malformedToolUseError{cause: errors.New("a quote inside the text is not escaped")}
+			return nil, false, "", &malformedToolUseError{cause: errors.New("a quote inside the text is not escaped")}
 		}
 		if text, ok := textWithStrayQuotes(clean); ok {
 			acpLogger.Warn("Antigravity left quotes unescaped in its text; reading them as part of the text")
-			return []*genai.Part{{Text: text}}, true, nil
+			return []*genai.Part{{Text: text}}, true, "", nil
 		}
 	}
 	if len(envelopes) == 0 {
 		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
-		return []*genai.Part{{Text: raw}}, false, nil
+		return []*genai.Part{{Text: raw}}, false, "no_envelope", nil
 	}
 	exact := complete && len(envelopes) == 1
+	inexactReason := ""
+	if len(envelopes) > 1 {
+		inexactReason = "multiple_envelopes"
+	} else if !complete {
+		inexactReason = "trailing_after_envelope"
+	}
 	var texts []string
 	var calls []*genai.Part
 	for _, envelope := range envelopes {
@@ -368,7 +379,7 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 		}
 		rawCalls, err := decodeEnvelopeToolCalls(envelope)
 		if err != nil {
-			return nil, false, &malformedToolUseError{cause: err}
+			return nil, false, "", &malformedToolUseError{cause: err}
 		}
 		if len(rawCalls) == 0 {
 			continue
@@ -388,17 +399,20 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 		}
 		for _, tc := range rawCalls {
 			if strings.TrimSpace(tc.Name) == "" {
-				return nil, false, errors.New("Antigravity ACP returned a tool call without a name")
+				return nil, false, "", errors.New("Antigravity ACP returned a tool call without a name")
 			}
 			var input map[string]any
 			if len(tc.Input) > 0 && string(tc.Input) != "null" {
 				if err := json.Unmarshal(tc.Input, &input); err != nil {
-					return nil, false, fmt.Errorf("decode Antigravity ACP tool call: %w", err)
+					return nil, false, "", fmt.Errorf("decode Antigravity ACP tool call: %w", err)
 				}
 				restoreBackslashLetters(input)
 			}
 			if hasMatchingCall(calls, tc.Name, input) {
 				exact = false
+				if inexactReason == "" {
+					inexactReason = "duplicate_tool_call"
+				}
 				acpLogger.Warn("Antigravity repeated an identical tool call in tool_uses; duplicate dropped", "tool", tc.Name)
 				continue
 			}
@@ -414,9 +428,9 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 	}
 	parts = append(parts, calls...)
 	if len(parts) == 0 {
-		return nil, false, errors.New("Antigravity ACP returned neither text nor a tool call")
+		return nil, false, "", errors.New("Antigravity ACP returned neither text nor a tool call")
 	}
-	return parts, exact, nil
+	return parts, exact, inexactReason, nil
 }
 
 func hasMatchingCall(calls []*genai.Part, name string, input map[string]any) bool {
@@ -587,18 +601,23 @@ func plainSafeEnd(t string) int {
 
 // acpAnswerParts is parseAnswer for a finished prompt: a refusal may legitimately come with no text, and a tool call cut off by the output limit is passed on as text with that stop reason, since writing it again would run into the same limit.
 func acpAnswerParts(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, bool, error) {
+	parts, exact, _, err := acpAnswerPartsDetail(raw, result, names)
+	return parts, exact, err
+}
+
+func acpAnswerPartsDetail(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, bool, string, error) {
 	if result.StopReason == acp.StopReasonEndTurn && toolUseAfterProse(raw, names) {
-		return nil, false, &malformedToolUseError{cause: errors.New("tool call written after plain text"), afterProse: true}
+		return nil, false, "", &malformedToolUseError{cause: errors.New("tool call written after plain text"), afterProse: true}
 	}
-	parts, exact, err := parseAnswer(raw)
+	parts, exact, inexactReason, err := parseAnswerDetail(raw)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
-		return nil, false, nil
+		return nil, false, "", nil
 	}
 	if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) && result.StopReason == acp.StopReasonMaxTokens {
 		acpLogger.Warn("Antigravity reached its output limit inside a tool call; passing it on as text")
-		return []*genai.Part{{Text: raw}}, false, nil
+		return []*genai.Part{{Text: raw}}, false, "max_tokens", nil
 	}
-	return parts, exact, err
+	return parts, exact, inexactReason, err
 }
 
 func stripCodeFence(raw string) string {
@@ -751,13 +770,14 @@ const (
 
 // envelopeDecoder turns answer chunks into text deltas as early as the envelope allows. The complete answer is still parsed at the end, which stays authoritative for tool calls.
 type envelopeDecoder struct {
-	raw       strings.Builder
-	mode      envelopeMode
-	pos       int
-	emitted   strings.Builder
-	answer    []*genai.Part
-	exact     bool
-	toolNames map[string]struct{}
+	raw           strings.Builder
+	mode          envelopeMode
+	pos           int
+	emitted       strings.Builder
+	answer        []*genai.Part
+	exact         bool
+	inexactReason string
+	toolNames     map[string]struct{}
 }
 
 // feed adds a chunk and returns the text that can be shown now.
@@ -897,8 +917,8 @@ func decodeJSONStringBody(body string) (string, error) {
 
 // finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope matching any text already streamed to Claude Code.
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
-	parts, exact, err := acpAnswerParts(d.raw.String(), result, d.toolNames)
-	d.answer, d.exact = parts, exact
+	parts, exact, inexactReason, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
+	d.answer, d.exact, d.inexactReason = parts, exact, inexactReason
 	if err != nil || d.emitted.Len() == 0 {
 		return parts, err
 	}
@@ -919,6 +939,9 @@ func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, erro
 	}
 	if !matched {
 		d.exact = false
+		if d.inexactReason == "" {
+			d.inexactReason = "streamed_text_mismatch"
+		}
 	}
 	return rest, nil
 }

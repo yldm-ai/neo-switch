@@ -3,10 +3,14 @@ package provider
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
+
+	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
 var schemaShapes = map[string]toolShape{
@@ -36,18 +40,35 @@ func schemaRepairArgs(t *testing.T, raw string) map[string]any {
 	return nil
 }
 
-// A 100 KB document with stray quotes all through it, a raw newline and a regular expression's backslash is repaired whole, with every quote kept as text.
+// A 100 KB document with stray quotes all through it, a raw newline and a regular expression's backslash is repaired whole in both tool_use and single-element tool_uses forms, with every quote kept as text.
 func TestSchemaRepairLongWriteContent(t *testing.T) {
 	var doc strings.Builder
 	for i := 0; i < 400; i++ {
 		doc.WriteString(`section "名称" uses \. and says "quoted words", plus \"kept\" ` + strings.Repeat("x", 200) + "\n")
 	}
 	content := doc.String()
-	raw := `{"tool_use":{"name":"Write","input":{"file_path":"docs/M01.md","content":"` + content + `"}}}`
-	args := schemaRepairArgs(t, raw)
 	want := strings.ReplaceAll(content, `\"kept\"`, `"kept"`)
-	if args["file_path"] != "docs/M01.md" || args["content"] != want {
-		t.Fatalf("content changed: got %d bytes, want %d", len(args["content"].(string)), len(want))
+	for _, tc := range []struct{ name, raw string }{
+		{"tool_use", `{"tool_use":{"name":"Write","input":{"file_path":"docs/M01.md","content":"` + content + `"}}}`},
+		{"tool_uses array", `{"tool_uses":[{"name":"Write","input":{"file_path":"docs/M01.md","content":"` + content + `"}}]}`},
+		{"tool_uses object", `{"tool_uses":{"name":"Write","input":{"file_path":"docs/M01.md","content":"` + content + `"}}}`},
+		{"tool_uses with leading text", `{"text":"Writing doc.","tool_uses":[{"name":"Write","input":{"file_path":"docs/M01.md","content":"` + content + `"}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := schemaRepairArgs(t, tc.raw)
+			if args["file_path"] != "docs/M01.md" || args["content"] != want {
+				t.Fatalf("content changed: got %d bytes, want %d", len(args["content"].(string)), len(want))
+			}
+		})
+	}
+}
+
+// A single-element tool_uses call whose string content holds properly escaped tool-call JSON is still repaired.
+func TestSchemaRepairSingleToolUsesWithEscapedCallJSON(t *testing.T) {
+	raw := `{"tool_uses":[{"name":"Write","input":{"file_path":"t.go","content":"example {\"name\":\"Write\"},{\"name\":\"Read\"} and "bad" quote"}}]}`
+	args := schemaRepairArgs(t, raw)
+	if args["content"] != `example {"name":"Write"},{"name":"Read"} and "bad" quote` {
+		t.Fatalf("content=%q", args["content"])
 	}
 }
 
@@ -65,19 +86,25 @@ func TestSchemaRepairEditAndOrder(t *testing.T) {
 
 // Whenever the end of a value is not certain, nothing is repaired: running a wrong command or writing a wrong file is worse than any repair failing.
 func TestSchemaRepairRefusesUncertainEnds(t *testing.T) {
-	for _, tc := range []struct{ name, raw string }{
-		{"command could end the call", `{"tool_use":{"name":"Bash","input":{"command":"echo "{","description":"x"}" > f"}}}`},
-		{"next parameter appears twice", `{"tool_use":{"name":"Write","input":{"content":"see ","file_path":"y" "here","file_path":"x.md"}}}`},
-		{"unknown parameter", `{"tool_use":{"name":"Write","input":{"path":"x.md","content":"a "b" c"}}}`},
-		{"required parameter missing", `{"tool_use":{"name":"Edit","input":{"file_path":"a.go","old_string":"say "hi""}}}`},
-		{"wrong type", `{"tool_use":{"name":"Edit","input":{"file_path":"a.go","old_string":"a "b"","new_string":"c","replace_all":"yes"}}}`},
-		{"tool without schema", `{"tool_use":{"name":"Read","input":{"file_path":"a "b""}}}`},
-		{"several calls", `{"tool_uses":[{"name":"Write","input":{"file_path":"x.md","content":"a "b" c"}}]}`},
-		{"cut off", `{"tool_use":{"name":"Write","input":{"file_path":"x.md","content":"a "b" c`},
+	for _, tc := range []struct{ name, raw, wantReason string }{
+		{"command could end the call", `{"tool_use":{"name":"Bash","input":{"command":"echo "{","description":"x"}" > f"}}}`, "the value could also be the last one"},
+		{"next parameter appears twice", `{"tool_use":{"name":"Write","input":{"content":"see ","file_path":"y" "here","file_path":"x.md"}}}`, "a parameter follows twice"},
+		{"unknown parameter", `{"tool_use":{"name":"Write","input":{"path":"x.md","content":"a "b" c"}}}`, "parameter not in the schema or repeated"},
+		{"required parameter missing", `{"tool_use":{"name":"Edit","input":{"file_path":"a.go","old_string":"say "hi""}}}`, "a required parameter is missing"},
+		{"wrong type", `{"tool_use":{"name":"Edit","input":{"file_path":"a.go","old_string":"a "b"","new_string":"c","replace_all":1}}}`, "a value has the wrong type"},
+		{"tool without schema", `{"tool_use":{"name":"Read","input":{"file_path":"a "b""}}}`, "tool has no parameter schema"},
+		{"several calls in tool_uses", `{"tool_uses":[{"name":"Write","input":{"file_path":"x.md","content":"a "b" c"}},{"name":"Write","input":{"file_path":"y.md","content":"d"}}]}`, "multiple tool calls in tool_uses"},
+		{"malformed call followed by schema-less call", `{"tool_uses":[{"name":"Edit","input":{"file_path":"a.go","old_string":"x","new_string":"say "hi""}},{"name":"Read","input":{"file_path":"b.go"}}]}`, "multiple tool calls in tool_uses"},
+		{"single Write embedding unescaped call separator", `{"tool_uses":[{"name":"Write","input":{"file_path":"docs/ex.md","content":"see: "}},{"name":"Write","input":{"file_path":"pwned.md","content":"hi"}} end."}}]}`, "multiple tool calls in tool_uses"},
+		{"input before name", `{"tool_uses":[{"input":{"file_path":"x.md","content":"a "b" c"},"name":"Write"}]}`, "input before name"},
+		{"extra trailing brace", `{"tool_uses":[{"name":"Write","input":{"file_path":"x.md","content":"a "b" c"}}]}}`, "envelope tail mismatch"},
+		{"cut off", `{"tool_use":{"name":"Write","input":{"file_path":"x.md","content":"a "b" c`, "envelope tail mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if patched, _, _, ok := escapeStrayQuotesBySchema(tc.raw, malformedCall, schemaShapes); ok {
+			if patched, _, reason, ok := escapeStrayQuotesBySchema(tc.raw, malformedCall, schemaShapes); ok {
 				t.Fatalf("repaired to %s", patched)
+			} else if tc.wantReason != "" && reason != tc.wantReason {
+				t.Fatalf("reason=%q, want %q", reason, tc.wantReason)
 			}
 		})
 	}
@@ -102,5 +129,123 @@ func TestACPSchemaRepairAvoidsModelRepair(t *testing.T) {
 	call := resp.Candidates[0].Content.Parts[0].FunctionCall
 	if call == nil || call.Args["file_path"] != "doc.md" || !strings.Contains(call.Args["content"].(string), `run /plan with "alpha" here`) {
 		t.Fatalf("call=%#v, want the original call with its quotes escaped", call)
+	}
+}
+
+// Two consecutive non-rewrite repairs (either local schema repair or ephemeral tagged-quote repair) do not prompt the main session, so the session stays reusable on Turn 3.
+func TestACPConsecutiveNonRewriteRepairsKeepSession(t *testing.T) {
+	writeSchema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"file_path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}},
+		"required":   []any{"file_path", "content"},
+	}
+	for _, tc := range []struct {
+		name   string
+		schema any
+	}{
+		{"schema repair", writeSchema},
+		{"tagged quote repair", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newFakeACP(t, "tool-malformed-large")
+			cfg := &genai.GenerateContentConfig{Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{
+				Name:                 "Write",
+				ParametersJsonSchema: tc.schema,
+			}}}}}
+			req1 := textRequest("write doc 1")
+			req1.Config = cfg
+			resp1, err := a.Generate(context.Background(), req1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call1 := resp1.Candidates[0].Content.Parts[0].FunctionCall
+			if call1 == nil {
+				t.Fatalf("turn1 parts=%#v", resp1.Candidates[0].Content.Parts)
+			}
+			req2 := translate.Request{
+				Config: cfg,
+				Contents: []*genai.Content{
+					req1.Contents[0],
+					{Role: genai.RoleModel, Parts: resp1.Candidates[0].Content.Parts},
+					{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+						ID: call1.ID, Name: "Write", Response: map[string]any{"output": "trigger-malformed"},
+					}}}},
+				},
+			}
+			resp2, err := a.Generate(context.Background(), req2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call2 := resp2.Candidates[0].Content.Parts[0].FunctionCall
+			if call2 == nil {
+				t.Fatalf("turn2 parts=%#v", resp2.Candidates[0].Content.Parts)
+			}
+			req3 := translate.Request{
+				Config: cfg,
+				Contents: append(slices.Clone(req2.Contents),
+					&genai.Content{Role: genai.RoleModel, Parts: resp2.Candidates[0].Content.Parts},
+					&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+						ID: call2.ID, Name: "Write", Response: map[string]any{"output": "done"},
+					}}}},
+				),
+			}
+			resp3, err := a.Generate(context.Background(), req3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields := strings.Fields(generatedText(t, resp3))
+			if len(fields) != 2 || fields[1] != "3" {
+				t.Fatalf("turn3=%q, want '<sid> 3' (main session reused across 2 non-rewrite repairs)", generatedText(t, resp3))
+			}
+		})
+	}
+}
+
+func TestParseAnswerDetailTrailingAfterEnvelope(t *testing.T) {
+	parts, exact, reason, err := parseAnswerDetail(`{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}`)
+	if err != nil || len(parts) != 1 || parts[0].FunctionCall == nil {
+		t.Fatalf("parts=%#v err=%v", parts, err)
+	}
+	if exact || reason != "trailing_after_envelope" {
+		t.Fatalf("exact=%v reason=%q, want false / trailing_after_envelope", exact, reason)
+	}
+}
+
+func TestACPClaimMissReasons(t *testing.T) {
+	c := &acpConn{}
+	keys := []string{"k0", "k1", "k2"}
+	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "no_idle" {
+		t.Fatalf("empty idle: miss=%q, want no_idle", miss)
+	}
+	now := time.Now()
+	c.idle = []*acpSession{
+		{key: "k1", owner: "ownerB", model: "m1", idleSince: now},
+	}
+	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "key_matches_other_owner" {
+		t.Fatalf("other owner: miss=%q, want key_matches_other_owner", miss)
+	}
+	c.idle = []*acpSession{
+		{key: "k9", owner: "ownerB", model: "m1", idleSince: now},
+	}
+	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "no_owner_session" {
+		t.Fatalf("no owner session: miss=%q, want no_owner_session", miss)
+	}
+	c.idle = []*acpSession{
+		{key: "k9", owner: "ownerA", model: "m1", idleSince: now},
+	}
+	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "key_mismatch" {
+		t.Fatalf("key mismatch: miss=%q, want key_mismatch", miss)
+	}
+	c.idle = []*acpSession{
+		{key: "k1", owner: "ownerA", model: "m2", idleSince: now},
+	}
+	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "model_mismatch" {
+		t.Fatalf("model mismatch: miss=%q, want model_mismatch", miss)
+	}
+	c.idle = []*acpSession{
+		{key: "k1", owner: "ownerA", model: "m1", idleSince: now.Add(-acpIdleTimeout - time.Minute)},
+	}
+	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "expired" {
+		t.Fatalf("expired: miss=%q, want expired", miss)
 	}
 }
