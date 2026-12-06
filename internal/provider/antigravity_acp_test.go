@@ -570,13 +570,13 @@ func runFakeACP(mode string) {
 					}
 				case strings.Contains(text, "was not valid JSON"):
 					p.answer = `{"tool_use":{"name":"Write","input":{"file_path":"rewritten.md","content":"full-rewrite"}}}`
-				case sessionPrompts[p.sid] == 1:
+				case sessionPrompts[p.sid] == 1 || strings.Contains(text, "trigger-malformed"):
 					pad := strings.Repeat("x", 3000)
 					if mode == "tool-malformed-large-unfixable" {
 						pad = strings.Repeat("x", 20000)
 					}
 					// Include a raw newline before cluster 1, a /plan slash command inside cluster 1, and unescaped quotes around alpha and 中文.
-					p.answer = `{"tool_use":{"name":"Write","input":{"file_path":"doc.md","content":"line1` + "\n" + pad + ` run /plan with "alpha" here ` + pad + ` end "中文" tail"}}}`
+					p.answer = `{"tool_uses":[{"name":"Write","input":{"file_path":"doc.md","content":"line1` + "\n" + pad + ` run /plan with "alpha" here ` + pad + ` end "中文" tail"}}]}`
 				default:
 					p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
 				}

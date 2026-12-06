@@ -76,36 +76,68 @@ func jsonStringList(value any) []string {
 }
 
 var (
-	// schemaToolUseHead is the start of an envelope with one tool call, up to the opening brace of its input; an optional text before it must be a valid JSON string.
-	schemaToolUseHead = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_use"\s*:\s*\{\s*"name"\s*:\s*"([^"\\]+)"\s*,\s*"input"\s*:\s*\{`)
-	// schemaToolUseTail closes the input, the call and the envelope.
+	// schemaEnvelopeHead matches the start of an envelope with a tool_use or tool_uses field; an optional leading text must be a valid JSON string.
+	schemaEnvelopeHead = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_uses?"\s*:\s*`)
+	// schemaCallHead matches one tool call object up to the opening brace of its input.
+	schemaCallHead = regexp.MustCompile(`^\{\s*"name"\s*:\s*"([^"\\]+)"\s*,\s*"input"\s*:\s*\{`)
+	// schemaInputFirstHead detects a call that wrote "input" before "name" so logs distinguish it from other head mismatches.
+	schemaInputFirstHead = regexp.MustCompile(`^\{\s*"input"\s*:\s*\{`)
+	// schemaToolUseTail closes the input, the call object and the envelope.
 	schemaToolUseTail = regexp.MustCompile(`\}\s*\}\s*\}\s*$`)
+	// schemaToolUsesArrayTail closes the input, the call object, the tool_uses array and the envelope.
+	schemaToolUsesArrayTail = regexp.MustCompile(`\}\s*\}\s*\]\s*\}\s*$`)
+	// schemaNextCall detects another call object inside a tool_uses array (or unescaped embedded call JSON) without filtering by known schemas, so a multi-call array is never swallowed into one call and a single Write embedding call JSON is never split.
+	schemaNextCall = regexp.MustCompile(`\}\s*,\s*\{\s*"(?:name|input)"\s*:`)
 	// schemaKey is a parameter name and its colon.
 	schemaKey = regexp.MustCompile(`^"([^"\\]+)"\s*:\s*`)
 )
 
-// escapeStrayQuotesBySchema returns rawAnswer with the stray quotes in its one tool call escaped, and how many it escaped. ok is false, with the reason, when the answer is not such a call or the ends of its values are not certain.
+// escapeStrayQuotesBySchema returns rawAnswer with the stray quotes in its single tool call escaped (accepting "tool_use":{...}, "tool_uses":{...}, and single-element "tool_uses":[{...}]), and how many it escaped. ok is false, with the reason, when the answer is not one such call or the ends of its values are not certain.
 func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape) (patched string, escaped int, reason string, ok bool) {
 	if malformed == nil || malformed.afterProse || errors.Is(malformed.cause, io.ErrUnexpectedEOF) {
 		return "", 0, "not a complete tool call", false
 	}
 	clean := strings.TrimSpace(stripCodeFence(rawAnswer))
-	head := schemaToolUseHead.FindStringSubmatchIndex(clean)
-	if head == nil {
-		return "", 0, "not one tool_use envelope", false
+	envHead := schemaEnvelopeHead.FindStringIndex(clean)
+	if envHead == nil {
+		return "", 0, "envelope head mismatch", false
 	}
-	name := clean[head[2]:head[3]]
+	callStart := envHead[1]
+	inArray := false
+	if callStart < len(clean) && clean[callStart] == '[' {
+		inArray = true
+		callStart++
+		for callStart < len(clean) && unicode.IsSpace(rune(clean[callStart])) {
+			callStart++
+		}
+	}
+	callHead := schemaCallHead.FindStringSubmatchIndex(clean[callStart:])
+	if callHead == nil {
+		if schemaInputFirstHead.MatchString(clean[callStart:]) {
+			return "", 0, "input before name", false
+		}
+		return "", 0, "call head mismatch", false
+	}
+	name := clean[callStart+callHead[2] : callStart+callHead[3]]
 	shape, known := shapes[name]
 	if !known {
 		return "", 0, "tool has no parameter schema", false
 	}
-	tail := schemaToolUseTail.FindStringIndex(clean[head[1]:])
-	if tail == nil {
-		return "", 0, "envelope does not end after the input", false
+	bodyStart := callStart + callHead[1]
+	tailPat := schemaToolUseTail
+	if inArray {
+		tailPat = schemaToolUsesArrayTail
 	}
-	body := clean[head[1] : head[1]+tail[0]]
+	tail := tailPat.FindStringIndex(clean[bodyStart:])
+	if tail == nil {
+		return "", 0, "envelope tail mismatch", false
+	}
+	body := clean[bodyStart : bodyStart+tail[0]]
+	if inArray && schemaNextCall.MatchString(body) {
+		return "", 0, "multiple tool calls in tool_uses", false
+	}
 	var out strings.Builder
-	out.WriteString(clean[:head[1]])
+	out.WriteString(clean[:bodyStart])
 	var seen []string
 	pos := 0
 	skipSpace := func() {
@@ -168,7 +200,7 @@ func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseErro
 	if escaped == 0 {
 		return "", 0, "no stray quote found", false
 	}
-	out.WriteString(clean[head[1]+tail[0]:])
+	out.WriteString(clean[bodyStart+tail[0]:])
 	patched = out.String()
 	if reason := checkRepairedCall(patched, name, shape, seen); reason != "" {
 		return "", 0, reason, false
@@ -237,8 +269,8 @@ func escapeUnescapedQuotes(s string) (string, int) {
 
 // checkRepairedCall returns why patched is not a valid call of the tool with exactly the parameters seen, or "".
 func checkRepairedCall(patched, name string, shape toolShape, seen []string) string {
-	parts, _, err := parseAnswer(patched)
-	if err != nil {
+	parts, exact, err := parseAnswer(patched)
+	if err != nil || !exact {
 		return "still not valid JSON"
 	}
 	var call *genai.FunctionCall

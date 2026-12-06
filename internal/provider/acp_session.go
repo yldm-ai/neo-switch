@@ -79,7 +79,7 @@ type acpSession struct {
 	level acp.SessionConfigValueId
 	// defaultLevel is the session's initial thought_level advertised by agy, used to restore the default after low-thinking replay chunks, low-thinking tool-call repairs, or when a later turn clears ThinkingLevel.
 	defaultLevel acp.SessionConfigValueId
-	// consecutiveRepairs counts back-to-back turns that needed a tool-call rewrite; reset to 0 on a clean turn, and capped to close sessions stuck in formatting drift.
+	// consecutiveRepairs counts back-to-back turns that needed an in-session tool-call rewrite; reset to 0 on a clean turn (left unchanged on local schema or ephemeral tagged-quote repairs that do not prompt the session), and capped to close sessions stuck in formatting drift.
 	consecutiveRepairs int
 	// model is the model that answers the session; a request continues only a session of the model it asks for.
 	model string
@@ -214,51 +214,81 @@ func textKey(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// claim removes and returns the idle session a request may continue, with how many of the request's messages it holds already; nil when there is none. keys are the request's historyKeys. Sessions idle for longer than acpIdleTimeout are closed on the way.
-func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpSession, int) {
+// claim removes and returns the idle session a request may continue, with how many of the request's messages it holds already, and when none matches, a short reason for logs; nil when there is none. keys are the request's historyKeys. Sessions idle for longer than acpIdleTimeout are closed on the way.
+func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpSession, int, string) {
 	c.mu.Lock()
 	expired := c.expireLocked(time.Now())
 	defer func() { go c.closeSessions(expired) }()
 	defer c.mu.Unlock()
 	held := len(keys) - 2 // every message but the new one
+	matchesRole := func(s *acpSession) bool {
+		switch role {
+		case roleUnknown:
+			return true
+		case roleMain, roleCompaction:
+			return s.owner == owner || s.owner == ""
+		case roleOther:
+			return s.owner == owner
+		}
+		return false
+	}
 	for i, s := range c.idle {
 		if s.key != keys[held] || s.model != model {
 			continue
 		}
-		mayTake := false
-		switch role {
-		case roleUnknown:
-			mayTake = true
-		case roleMain, roleCompaction:
-			mayTake = s.owner == owner || s.owner == ""
-		case roleOther:
-			mayTake = s.owner == owner
-		}
-		if mayTake {
+		if matchesRole(s) {
 			c.idle = slices.Delete(c.idle, i, i+1)
-			return s, held
+			return s, held, ""
 		}
 	}
-	if role != roleOther {
-		return nil, 0
-	}
-	// A background session continues from the main history it branched from, when this request extends it; the longest such history wins.
-	at := make(map[string]int, len(keys))
-	for m, key := range keys[:held+1] {
-		at[key] = m
-	}
-	best, from := -1, 0
-	for i, s := range c.idle {
-		if m, ok := at[s.branch]; ok && s.owner == owner && s.model == model && s.branch != "" && m > from {
-			best, from = i, m
+	if role == roleOther {
+		// A background session continues from the main history it branched from, when this request extends it; the longest such history wins.
+		at := make(map[string]int, len(keys))
+		for m, key := range keys[:held+1] {
+			at[key] = m
+		}
+		best, from := -1, 0
+		for i, s := range c.idle {
+			if m, ok := at[s.branch]; ok && s.owner == owner && s.model == model && s.branch != "" && m > from {
+				best, from = i, m
+			}
+		}
+		if best >= 0 {
+			s := c.idle[best]
+			c.idle = slices.Delete(c.idle, best, best+1)
+			return s, from, ""
 		}
 	}
-	if best < 0 {
-		return nil, 0
+	for _, s := range expired {
+		if s.key == keys[held] && s.model == model && matchesRole(s) {
+			return nil, 0, "expired"
+		}
 	}
-	s := c.idle[best]
-	c.idle = slices.Delete(c.idle, best, best+1)
-	return s, from
+	if len(c.idle) == 0 {
+		return nil, 0, "no_idle"
+	}
+	var sameOwnerModel, sameOwnerOtherModel, keyOtherOwner bool
+	for _, s := range c.idle {
+		if matchesRole(s) {
+			if s.model == model {
+				sameOwnerModel = true
+			} else {
+				sameOwnerOtherModel = true
+			}
+		} else if s.key == keys[held] && s.model == model {
+			keyOtherOwner = true
+		}
+	}
+	switch {
+	case sameOwnerModel:
+		return nil, 0, "key_mismatch"
+	case sameOwnerOtherModel:
+		return nil, 0, "model_mismatch"
+	case keyOtherOwner:
+		return nil, 0, "key_matches_other_owner"
+	default:
+		return nil, 0, "no_owner_session"
+	}
 }
 
 // keepSession files an answered session for the next request of its conversation. A connection that is retired or has exited keeps nothing. Over acpIdleSessions, the session answered longest ago is closed, those of main threads last.
@@ -319,6 +349,9 @@ func (c *acpConn) expireLocked(now time.Time) []*acpSession {
 
 // closeSessions ends sessions in agy. It uses a context of its own, so that a cancelled request still releases its session.
 func (c *acpConn) closeSessions(sessions []*acpSession) {
+	if c.conn == nil {
+		return
+	}
 	for _, s := range sessions {
 		ctx, cancel := context.WithTimeout(context.Background(), acpCloseTimeout)
 		_, _ = c.conn.CloseSession(ctx, acp.CloseSessionRequest{SessionId: s.id})
@@ -339,13 +372,18 @@ type acpExchange struct {
 	model string
 	// branch is the main history a background session continues from, when it started from it or caught up with it for this request; "" when it continued its own exchange.
 	branch string
-	result acp.PromptResponse
+	// reuseMiss records why continuation did not reuse an idle session, for multi-prompt new_session logs.
+	reuseMiss string
+	result    acp.PromptResponse
 }
 
 // end releases the connection. The session is kept for the conversation's next request only when answer is exactly the model turn Claude Code received and will send back; otherwise it is closed, since the next request could not match it, or would build on an answer Claude Code never saw. A compaction's session is closed too: the main thread continues from the summary.
 func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
 	defer x.c.release()
 	if !delivered || len(answer) == 0 || x.result.StopReason != acp.StopReasonEndTurn || x.role == roleCompaction {
+		if delivered && len(answer) > 0 && x.result.StopReason != acp.StopReasonEndTurn && x.role != roleCompaction {
+			acpLogger.Warn("Antigravity turn ended without end_turn; session will not be reused", "stop_reason", x.result.StopReason)
+		}
 		x.c.closeSessions([]*acpSession{x.session})
 		return
 	}

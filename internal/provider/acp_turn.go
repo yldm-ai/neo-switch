@@ -287,8 +287,9 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 	queue := newChunkQueue[acpChunk]()
 	pushText := func(text string) { queue.push(acpChunk{text: text}) }
 	type outcome struct {
-		x   *acpExchange
-		err error
+		x       *acpExchange
+		rewrote bool
+		err     error
 	}
 	done := make(chan outcome, 1)
 	go func() {
@@ -297,11 +298,11 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 			onThought = func(text string) { queue.push(acpChunk{thought: true, text: text}) }
 		}
 		x, err := a.run(ctx, req, pushText, onThought)
-		done <- outcome{x, err}
+		done <- outcome{x: x, err: err}
 	}()
 	names := answerToolNames(req)
 	decoder := envelopeDecoder{toolNames: names}
-	// repaired is set once the session was asked to write a malformed tool call again.
+	// repaired is set once repairToolUse has been attempted for this turn.
 	repaired := false
 	relay := func() {
 		for _, chunk := range queue.drain() {
@@ -338,19 +339,23 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				decoder = envelopeDecoder{mode: envelopeBuffered, toolNames: names}
 				decoder.emitted.WriteString(streamed)
 				go func() {
-					if err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText); err != nil {
-						done <- outcome{nil, err}
+					rewrote, err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText)
+					if err != nil {
+						done <- outcome{err: err}
 						return
 					}
-					done <- outcome{x, nil}
+					done <- outcome{x: x, rewrote: rewrote}
 				}()
 				continue
 			}
 			if repaired {
 				err = secondMalformed(err)
-				x.session.consecutiveRepairs++
-				if x.session.consecutiveRepairs >= 2 {
-					decoder.exact = false
+				if out.rewrote {
+					x.session.consecutiveRepairs++
+					if x.session.consecutiveRepairs >= 2 {
+						decoder.exact = false
+						acpLogger.Warn("Closing Antigravity session after consecutive tool-call rewrites", "consecutive_rewrites", x.session.consecutiveRepairs)
+					}
 				}
 			} else if err == nil {
 				x.session.consecutiveRepairs = 0
@@ -359,6 +364,14 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				x.end(nil, false)
 				a.fail(t, err)
 				return
+			}
+			if !decoder.exact {
+				switch decoder.inexactReason {
+				case "trailing_after_envelope":
+					acpLogger.Warn("Antigravity answered with trailing text after the JSON envelope; session will not be reused")
+				case "streamed_text_mismatch":
+					acpLogger.Warn("Antigravity repaired answer omitted streamed text; session will not be reused")
+				}
 			}
 			t.complete(x, acpFinalResponse(parts, x.result), decoder.answer, decoder.exact)
 			return
