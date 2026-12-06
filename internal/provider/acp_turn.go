@@ -201,15 +201,6 @@ func (a *AntigravityACP) dropLocked(t *acpTurn, cause error) {
 	}
 }
 
-// forget removes t from the turns a retry can join, leaving it to the requests already waiting for it.
-func (a *AntigravityACP) forget(t *acpTurn) {
-	a.turnsMu.Lock()
-	defer a.turnsMu.Unlock()
-	if a.turns[t.key] == t {
-		delete(a.turns, t.key)
-	}
-}
-
 // dropTurns cancels every turn, for Close.
 func (a *AntigravityACP) dropTurns() {
 	a.turnsMu.Lock()
@@ -237,16 +228,28 @@ func (t *acpTurn) signalLocked() {
 	t.changed = make(chan struct{})
 }
 
-// fail ends the turn with err. An error Claude Code does not retry is kept for its retries to collect at once; any other is not, so the next retry starts over instead of failing in an instant.
+// fail ends the turn with err. An error Claude Code does not retry is kept for its retries to collect at once; any other is forgotten before waking waiters (holding turnsMu -> t.mu in the same order as attachTurn/detachTurn), so a retry starts over and no timer or detachTurn race remains.
 func (a *AntigravityACP) fail(t *acpTurn, err error) {
+	var unavailable *translate.UnavailableError
+	if !errors.As(err, &unavailable) {
+		a.turnsMu.Lock()
+		if a.turns[t.key] == t {
+			delete(a.turns, t.key)
+		}
+		if t.timer != nil {
+			t.timer.Stop()
+		}
+		t.mu.Lock()
+		t.finished, t.err = true, err
+		t.signalLocked()
+		t.mu.Unlock()
+		a.turnsMu.Unlock()
+		return
+	}
 	t.mu.Lock()
 	t.finished, t.err = true, err
 	t.signalLocked()
 	t.mu.Unlock()
-	var unavailable *translate.UnavailableError
-	if !errors.As(err, &unavailable) {
-		a.forget(t)
-	}
 }
 
 // complete ends the turn with its answer. The session stays open until a request delivers the answer or the turn is dropped.
@@ -368,10 +371,12 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 			if !decoder.exact {
 				switch decoder.inexactReason {
 				case "trailing_after_envelope":
-					acpLogger.Warn("Antigravity answered with trailing text after the JSON envelope; session will not be reused")
+					acpLogger.Warn("Antigravity answered with trailing text after the JSON envelope; session will not be reused", "trailing_bytes", decoder.trailingBytes, "trailing_kind", decoder.trailingKind)
 				case "streamed_text_mismatch":
 					acpLogger.Warn("Antigravity repaired answer omitted streamed text; session will not be reused")
 				}
+			} else if decoder.extraBraces > 0 {
+				acpLogger.Warn("Antigravity answered with extra closing braces after the JSON envelope; keeping session", "extra_braces", decoder.extraBraces)
 			}
 			t.complete(x, acpFinalResponse(parts, x.result), decoder.answer, decoder.exact)
 			return

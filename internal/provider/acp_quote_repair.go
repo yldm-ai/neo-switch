@@ -319,7 +319,7 @@ func (a *AntigravityACP) repairMalformedQuotes(ctx context.Context, x *acpExchan
 			return "", rounds, false
 		}
 		repaired := repairJSONStrings(current)
-		_, _, err := decodeEnvelopes(repaired)
+		_, _, _, err := decodeEnvelopes(repaired)
 		var syn *json.SyntaxError
 		if !errors.As(err, &syn) || syn.Offset <= 0 || syn.Offset >= int64(len(repaired)) {
 			return "", rounds, false
