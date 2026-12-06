@@ -329,47 +329,63 @@ func decodeRawToolCalls(raw json.RawMessage) ([]acpToolCall, error) {
 	}
 }
 
-// parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object or non-JSON answers are likewise not exact.
+// parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object, trailing-text, or non-JSON answers are likewise not exact; 1-2 stray closing braces alone after one complete envelope drop nothing and keep exact = true.
 func parseAnswer(raw string) ([]*genai.Part, bool, error) {
-	parts, exact, _, err := parseAnswerDetail(raw)
-	return parts, exact, err
+	parts, detail, err := parseAnswerDetail(raw)
+	return parts, detail.exact, err
 }
 
-func parseAnswerDetail(raw string) ([]*genai.Part, bool, string, error) {
+// answerParseDetail reports why parseAnswer marked a response inexact or accepted stray closing braces, for once-per-turn session-reuse diagnostics.
+type answerParseDetail struct {
+	exact         bool
+	inexactReason string
+	extraBraces   int
+	trailingBytes int
+	trailingKind  string
+}
+
+func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, false, "", errEmptyACPAnswer
+		return nil, answerParseDetail{}, errEmptyACPAnswer
 	}
 	clean := stripCodeFence(raw)
-	envelopes, complete, _ := decodeEnvelopes(clean)
+	envelopes, complete, trailing, _ := decodeEnvelopes(clean)
 	if len(envelopes) == 0 {
 		// Models write literal newlines or tabs inside JSON strings, and backslashes that are no JSON escape (a regular expression's \. or \|, a Windows path); accept those before giving up on the envelope.
 		repaired := repairJSONStrings(clean)
 		var err error
-		envelopes, complete, err = decodeEnvelopes(repaired)
+		envelopes, complete, trailing, err = decodeEnvelopes(repaired)
 		if len(envelopes) == 0 && (toolUseStart.MatchString(clean) || toolUseStart.MatchString(repaired)) {
-			return nil, false, "", &malformedToolUseError{cause: err, snippet: syntaxErrorSnippet(repaired, err)}
+			return nil, answerParseDetail{}, &malformedToolUseError{cause: err, snippet: syntaxErrorSnippet(repaired, err)}
 		}
 	}
 	if len(envelopes) == 0 && textEnvelopePrefix.MatchString(clean) {
 		if toolKeyAfterText.MatchString(clean) {
 			// The text before a tool call holds an unescaped quote; only the model can tell where its tool call starts.
-			return nil, false, "", &malformedToolUseError{cause: errors.New("a quote inside the text is not escaped")}
+			return nil, answerParseDetail{}, &malformedToolUseError{cause: errors.New("a quote inside the text is not escaped")}
 		}
 		if text, ok := textWithStrayQuotes(clean); ok {
 			acpLogger.Warn("Antigravity left quotes unescaped in its text; reading them as part of the text")
-			return []*genai.Part{{Text: text}}, true, "", nil
+			return []*genai.Part{{Text: text}}, answerParseDetail{exact: true}, nil
 		}
 	}
 	if len(envelopes) == 0 {
 		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
-		return []*genai.Part{{Text: raw}}, false, "no_envelope", nil
+		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope"}, nil
 	}
-	exact := complete && len(envelopes) == 1
-	inexactReason := ""
+	detail := answerParseDetail{exact: complete && len(envelopes) == 1}
 	if len(envelopes) > 1 {
-		inexactReason = "multiple_envelopes"
+		detail.inexactReason = "multiple_envelopes"
 	} else if !complete {
-		inexactReason = "trailing_after_envelope"
+		if trailing == "}" || trailing == "}}" {
+			// 1-2 stray closing braces after one complete envelope drop no text or tool call; keep the session reusable.
+			detail.exact = true
+			detail.extraBraces = len(trailing)
+		} else {
+			detail.inexactReason = "trailing_after_envelope"
+			detail.trailingBytes = len(trailing)
+			detail.trailingKind = classifyTrailing(trailing)
+		}
 	}
 	var texts []string
 	var calls []*genai.Part
@@ -379,7 +395,7 @@ func parseAnswerDetail(raw string) ([]*genai.Part, bool, string, error) {
 		}
 		rawCalls, err := decodeEnvelopeToolCalls(envelope)
 		if err != nil {
-			return nil, false, "", &malformedToolUseError{cause: err}
+			return nil, answerParseDetail{}, &malformedToolUseError{cause: err}
 		}
 		if len(rawCalls) == 0 {
 			continue
@@ -399,19 +415,19 @@ func parseAnswerDetail(raw string) ([]*genai.Part, bool, string, error) {
 		}
 		for _, tc := range rawCalls {
 			if strings.TrimSpace(tc.Name) == "" {
-				return nil, false, "", errors.New("Antigravity ACP returned a tool call without a name")
+				return nil, answerParseDetail{}, errors.New("Antigravity ACP returned a tool call without a name")
 			}
 			var input map[string]any
 			if len(tc.Input) > 0 && string(tc.Input) != "null" {
 				if err := json.Unmarshal(tc.Input, &input); err != nil {
-					return nil, false, "", fmt.Errorf("decode Antigravity ACP tool call: %w", err)
+					return nil, answerParseDetail{}, fmt.Errorf("decode Antigravity ACP tool call: %w", err)
 				}
 				restoreBackslashLetters(input)
 			}
 			if hasMatchingCall(calls, tc.Name, input) {
-				exact = false
-				if inexactReason == "" {
-					inexactReason = "duplicate_tool_call"
+				detail.exact = false
+				if detail.inexactReason == "" {
+					detail.inexactReason = "duplicate_tool_call"
 				}
 				acpLogger.Warn("Antigravity repeated an identical tool call in tool_uses; duplicate dropped", "tool", tc.Name)
 				continue
@@ -428,9 +444,9 @@ func parseAnswerDetail(raw string) ([]*genai.Part, bool, string, error) {
 	}
 	parts = append(parts, calls...)
 	if len(parts) == 0 {
-		return nil, false, "", errors.New("Antigravity ACP returned neither text nor a tool call")
+		return nil, answerParseDetail{}, errors.New("Antigravity ACP returned neither text nor a tool call")
 	}
-	return parts, exact, inexactReason, nil
+	return parts, detail, nil
 }
 
 func hasMatchingCall(calls []*genai.Part, name string, input map[string]any) bool {
@@ -460,21 +476,52 @@ func textWithStrayQuotes(clean string) (string, bool) {
 	return text, err == nil
 }
 
-// decodeEnvelopes reads the JSON objects at the start of s, one after another. complete is false when something other than another object follows them; err says what.
-func decodeEnvelopes(s string) ([]acpEnvelope, bool, error) {
+// decodeEnvelopes reads the JSON objects at the start of s, one after another. complete is false when something other than another object follows them; trailing is the trimmed remainder after the last decoded object, and err says what failed.
+func decodeEnvelopes(s string) ([]acpEnvelope, bool, string, error) {
 	decoder := json.NewDecoder(strings.NewReader(s))
 	var envelopes []acpEnvelope
+	var endOffset int64
 	for {
 		var envelope acpEnvelope
 		err := decoder.Decode(&envelope)
 		if errors.Is(err, io.EOF) {
-			return envelopes, true, nil
+			return envelopes, true, "", nil
 		}
 		if err != nil {
-			return envelopes, false, err
+			trailing := ""
+			if len(envelopes) > 0 && endOffset >= 0 && int(endOffset) <= len(s) {
+				trailing = strings.TrimSpace(s[endOffset:])
+			}
+			return envelopes, false, trailing, err
 		}
 		envelopes = append(envelopes, envelope)
+		endOffset = decoder.InputOffset()
 	}
+}
+
+// classifyTrailing summarizes the structural shape of trailing text after an envelope without logging prompt content.
+func classifyTrailing(rest string) string {
+	if rest == "" {
+		return ""
+	}
+	allClosing := true
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '}', ']', ' ', '\t', '\r', '\n':
+		default:
+			allClosing = false
+		}
+	}
+	if allClosing {
+		return "closing_punct"
+	}
+	if strings.HasPrefix(rest, "```") {
+		return "fence"
+	}
+	if rest[0] == '{' || rest[0] == '[' {
+		return "brace_open"
+	}
+	return "text"
 }
 
 // restoreBackslashLetters turns control characters in a tool call's input that a model writes only by escaping too little back into the \b and \f it wrote. JSON reads \b as a backspace, which no tool input means, but a model writes it for a regular expression's word boundary. A form feed is restored only in a command, where Claude Code refuses it as hiding text from the approval dialog: a file can hold real form feeds, which an edit or a write must keep.
@@ -601,23 +648,23 @@ func plainSafeEnd(t string) int {
 
 // acpAnswerParts is parseAnswer for a finished prompt: a refusal may legitimately come with no text, and a tool call cut off by the output limit is passed on as text with that stop reason, since writing it again would run into the same limit.
 func acpAnswerParts(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, bool, error) {
-	parts, exact, _, err := acpAnswerPartsDetail(raw, result, names)
-	return parts, exact, err
+	parts, detail, err := acpAnswerPartsDetail(raw, result, names)
+	return parts, detail.exact, err
 }
 
-func acpAnswerPartsDetail(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, bool, string, error) {
+func acpAnswerPartsDetail(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, answerParseDetail, error) {
 	if result.StopReason == acp.StopReasonEndTurn && toolUseAfterProse(raw, names) {
-		return nil, false, "", &malformedToolUseError{cause: errors.New("tool call written after plain text"), afterProse: true}
+		return nil, answerParseDetail{}, &malformedToolUseError{cause: errors.New("tool call written after plain text"), afterProse: true}
 	}
-	parts, exact, inexactReason, err := parseAnswerDetail(raw)
+	parts, detail, err := parseAnswerDetail(raw)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
-		return nil, false, "", nil
+		return nil, answerParseDetail{}, nil
 	}
 	if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) && result.StopReason == acp.StopReasonMaxTokens {
 		acpLogger.Warn("Antigravity reached its output limit inside a tool call; passing it on as text")
-		return []*genai.Part{{Text: raw}}, false, "max_tokens", nil
+		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "max_tokens"}, nil
 	}
-	return parts, exact, inexactReason, err
+	return parts, detail, err
 }
 
 func stripCodeFence(raw string) string {
@@ -777,6 +824,9 @@ type envelopeDecoder struct {
 	answer        []*genai.Part
 	exact         bool
 	inexactReason string
+	extraBraces   int
+	trailingBytes int
+	trailingKind  string
 	toolNames     map[string]struct{}
 }
 
@@ -917,8 +967,9 @@ func decodeJSONStringBody(body string) (string, error) {
 
 // finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope matching any text already streamed to Claude Code.
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
-	parts, exact, inexactReason, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
-	d.answer, d.exact, d.inexactReason = parts, exact, inexactReason
+	parts, detail, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
+	d.answer, d.exact, d.inexactReason = parts, detail.exact, detail.inexactReason
+	d.extraBraces, d.trailingBytes, d.trailingKind = detail.extraBraces, detail.trailingBytes, detail.trailingKind
 	if err != nil || d.emitted.Len() == 0 {
 		return parts, err
 	}

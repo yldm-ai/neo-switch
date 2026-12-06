@@ -18,7 +18,7 @@ func TestMapRepairedOffset(t *testing.T) {
 	clean := `{"tool_use":{"name":"Write","input":{"content":"line1` + "\n" + `regex \. and "bad" end"}}}`
 
 	repaired := repairJSONStrings(clean)
-	_, _, err := decodeEnvelopes(repaired)
+	_, _, _, err := decodeEnvelopes(repaired)
 	var syn *json.SyntaxError
 	if !errors.As(err, &syn) {
 		t.Fatalf("expected *json.SyntaxError, got %v", err)
