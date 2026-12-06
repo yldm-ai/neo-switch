@@ -583,11 +583,28 @@ func answerToolNames(req translate.Request) map[string]struct{} {
 	return names
 }
 
-// toolEnvelopeStart matches the start of a {"tool_use": ...} or {"tool_uses": ...} envelope anywhere in an answer; partialToolEnvelopeStart matches what may still become one when more chunks arrive.
-var (
-	toolEnvelopeStart        = regexp.MustCompile(`^\{\s*"tool_uses?"\s*:`)
-	partialToolEnvelopeStart = regexp.MustCompile(`^\{\s*(?:"(?:t(?:o(?:o(?:l(?:_(?:u(?:s(?:e(?:s?"?\s*)?)?)?)?)?)?)?)?)?)?$`)
-)
+// toolEnvelopeStart matches the start of a {"tool_use": ...}, {"tool_uses": ...}, or {"text": ..., "tool_use(s)": ...} envelope anywhere in an answer.
+var toolEnvelopeStart = regexp.MustCompile(`^\{\s*"(?:tool_uses?|text)"\s*:`)
+
+// isPartialEnvelopeStart reports whether s may still become toolEnvelopeStart when more chunks arrive.
+func isPartialEnvelopeStart(s string) bool {
+	if !strings.HasPrefix(s, "{") {
+		return false
+	}
+	rest := strings.TrimLeftFunc(s[1:], unicode.IsSpace)
+	if rest == "" {
+		return true
+	}
+	for _, key := range []string{`"tool_use"`, `"tool_uses"`, `"text"`} {
+		if strings.HasPrefix(key, rest) {
+			return true
+		}
+		if after, ok := strings.CutPrefix(rest, key); ok && strings.TrimSpace(after) == "" {
+			return true
+		}
+	}
+	return false
+}
 
 // toolUseAfterProse recognizes an answer of plain text followed by a complete tool envelope that runs to the end of the answer and calls only offered tools, with whatever separates the two. A fenced or inline example does not qualify, since the closing fence or backtick follows the envelope. It only leads to a rewrite: a call taken out of prose is never run, because the model may have meant an example.
 func toolUseAfterProse(raw string, names map[string]struct{}) bool {
@@ -614,18 +631,42 @@ func nextByte(s string, i int, c byte) int {
 	return -1
 }
 
-// offeredToolEnvelope reports whether s is exactly one JSON object with a single tool_use or tool_uses field whose calls all name offered tools and carry an object input.
+// offeredToolEnvelope reports whether s is exactly one JSON object with tool_use or tool_uses (and optionally a string text field) whose calls all name offered tools and carry an object input.
 func offeredToolEnvelope(s string, names map[string]struct{}) bool {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(s), &fields) != nil || len(fields) != 1 {
+	if json.Unmarshal([]byte(s), &fields) != nil {
+		if json.Unmarshal([]byte(repairJSONStrings(s)), &fields) != nil {
+			return false
+		}
+	}
+	if len(fields) == 0 {
 		return false
 	}
-	rawCalls := fields["tool_use"]
-	if rawCalls == nil {
-		rawCalls = fields["tool_uses"]
+	for k, v := range fields {
+		switch k {
+		case "text":
+			var text string
+			if json.Unmarshal(v, &text) != nil {
+				return false
+			}
+		case "tool_use", "tool_uses":
+		default:
+			return false
+		}
 	}
-	calls, err := decodeRawToolCalls(rawCalls)
-	if err != nil || len(calls) == 0 {
+	var calls []acpToolCall
+	for _, key := range []string{"tool_use", "tool_uses"} {
+		rawCalls, ok := fields[key]
+		if !ok {
+			continue
+		}
+		decoded, err := decodeRawToolCalls(rawCalls)
+		if err != nil {
+			return false
+		}
+		calls = append(calls, decoded...)
+	}
+	if len(calls) == 0 {
 		return false
 	}
 	for _, call := range calls {
@@ -639,11 +680,29 @@ func offeredToolEnvelope(s string, names map[string]struct{}) bool {
 // plainSafeEnd returns how much of plain answer text t can be shown now when tools are offered: everything before a "{" that starts, or may still start, a tool envelope. What follows waits for the final parse, so a tool call after prose never reaches the screen.
 func plainSafeEnd(t string) int {
 	for i := strings.IndexByte(t, '{'); i >= 0; i = nextByte(t, i, '{') {
-		if toolEnvelopeStart.MatchString(t[i:]) || partialToolEnvelopeStart.MatchString(t[i:]) {
+		if isPartialEnvelopeStart(t[i:]) {
 			return i
 		}
+		if !toolEnvelopeStart.MatchString(t[i:]) {
+			continue
+		}
+		if closedNonToolTextObject(t[i:]) {
+			continue
+		}
+		return i
 	}
 	return len(t)
+}
+
+// closedNonToolTextObject reports whether s starts with a complete JSON object that has no tool_use or tool_uses field, so streaming does not hold plain prose past an inline {"text":"..."} example.
+func closedNonToolTextObject(s string) bool {
+	var fields map[string]json.RawMessage
+	if json.NewDecoder(strings.NewReader(s)).Decode(&fields) != nil {
+		return false
+	}
+	_, hasTool := fields["tool_use"]
+	_, hasTools := fields["tool_uses"]
+	return !hasTool && !hasTools
 }
 
 // acpAnswerParts is parseAnswer for a finished prompt: a refusal may legitimately come with no text, and a tool call cut off by the output limit is passed on as text with that stop reason, since writing it again would run into the same limit.
