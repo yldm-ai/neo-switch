@@ -694,11 +694,14 @@ func plainSafeEnd(t string) int {
 	return len(t)
 }
 
-// closedNonToolTextObject reports whether s starts with a complete JSON object that has no tool_use or tool_uses field, so streaming does not hold plain prose past an inline {"text":"..."} example.
+// closedNonToolTextObject reports whether s starts with a complete JSON object that has no tool_use or tool_uses field, so streaming does not hold plain prose past an inline {"text":"..."} example. Like offeredToolEnvelope it falls back to repairJSONStrings, so an example with a stray backslash (a Windows path) is released as soon as it closes rather than at the end of the turn.
 func closedNonToolTextObject(s string) bool {
 	var fields map[string]json.RawMessage
 	if json.NewDecoder(strings.NewReader(s)).Decode(&fields) != nil {
-		return false
+		fields = nil
+		if json.NewDecoder(strings.NewReader(repairJSONStrings(s))).Decode(&fields) != nil {
+			return false
+		}
 	}
 	_, hasTool := fields["tool_use"]
 	_, hasTools := fields["tool_uses"]

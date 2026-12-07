@@ -195,6 +195,12 @@ func TestToolUseAfterProse(t *testing.T) {
 	if got := d.feed("more."); got != "more." {
 		t.Errorf("streamed %q", got)
 	}
+	if got := d.feed(` See {"text":"C:\users\a"} for `); got != ` See {"text":"C:\users\a"} for ` {
+		t.Errorf("streamed %q; a closed text-only example with a stray backslash was held", got)
+	}
+	if got := d.feed(`{"text":"C:\users","tool_use":{"name":"fixture_update","input":{}}}`); got != "" {
+		t.Errorf("streamed %q; a text+tool envelope with a stray backslash reached the screen", got)
+	}
 }
 
 func TestACPKeepsToolExamplesAsText(t *testing.T) {
