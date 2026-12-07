@@ -79,118 +79,148 @@ func TestParseAnswerReportsAMalformedToolCall(t *testing.T) {
 func TestACPRewritesAToolCallAppendedToPlainText(t *testing.T) {
 	req := textRequest("Update the fixture item.")
 	req.Config = &genai.GenerateContentConfig{Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "fixture_update"}}}}}
-	for _, stream := range []bool{false, true} {
-		name := "generate"
-		if stream {
-			name = "stream"
-		}
-		for _, twice := range []bool{false, true} {
-			mode := "tool-after-prose"
-			if twice {
-				mode += "-twice"
+	for _, base := range []string{"tool-after-prose", "text-tool-after-prose"} {
+		for _, stream := range []bool{false, true} {
+			name := "generate"
+			if stream {
+				name = "stream"
 			}
-			t.Run(name+"/"+mode, func(t *testing.T) {
-				a := newFakeACP(t, mode)
-				var parts []*genai.Part
-				var err error
-				collect := func(resp *genai.GenerateContentResponse, callErr error) {
-					if resp != nil {
-						parts = append(parts, resp.Candidates[0].Content.Parts...)
-					}
-					if callErr != nil {
-						err = callErr
-					}
-				}
-				if stream {
-					for resp, callErr := range a.Stream(context.Background(), req) {
-						collect(resp, callErr)
-					}
-				} else {
-					collect(a.Generate(context.Background(), req))
-				}
+			for _, twice := range []bool{false, true} {
+				mode := base
 				if twice {
-					// The prose before the envelope may already be streamed; the envelope itself never is.
-					var retryable *translate.RetryableError
-					if !errors.As(err, &retryable) || (!stream && len(parts) != 0) {
-						t.Fatalf("parts=%v, err=%v; want a retryable error", parts, err)
-					}
-					for _, part := range parts {
-						if part.FunctionCall != nil || strings.Contains(part.Text, "{") {
-							t.Fatalf("parts=%v; the envelope reached Claude Code", parts)
+					mode += "-twice"
+				}
+				t.Run(name+"/"+mode, func(t *testing.T) {
+					a := newFakeACP(t, mode)
+					var parts []*genai.Part
+					var err error
+					collect := func(resp *genai.GenerateContentResponse, callErr error) {
+						if resp != nil {
+							parts = append(parts, resp.Candidates[0].Content.Parts...)
+						}
+						if callErr != nil {
+							err = callErr
 						}
 					}
-					return
-				}
-				// Streamed, the prose arrives in chunks as it is written; the tool call comes last.
-				var text strings.Builder
-				for _, part := range parts[:max(len(parts)-1, 0)] {
-					text.WriteString(part.Text)
-				}
-				if err != nil || len(parts) < 2 || text.String() != "Updating the item now." {
-					t.Fatalf("parts=%v, err=%v; want clean text and a new tool call", parts, err)
-				}
-				call := parts[len(parts)-1].FunctionCall
-				if call == nil || call.Name != "fixture_update" || call.Args["value"] != "sx 2" {
-					t.Fatalf("call=%v; want the same session's second answer, not the original call", call)
-				}
-			})
+					if stream {
+						for resp, callErr := range a.Stream(context.Background(), req) {
+							collect(resp, callErr)
+						}
+					} else {
+						collect(a.Generate(context.Background(), req))
+					}
+					if twice {
+						// The prose before the envelope may already be streamed; the envelope itself never is.
+						var retryable *translate.RetryableError
+						if !errors.As(err, &retryable) || (!stream && len(parts) != 0) {
+							t.Fatalf("parts=%v, err=%v; want a retryable error", parts, err)
+						}
+						for _, part := range parts {
+							if part.FunctionCall != nil || strings.Contains(part.Text, "{") {
+								t.Fatalf("parts=%v; the envelope reached Claude Code", parts)
+							}
+						}
+						return
+					}
+					// Streamed, the prose arrives in chunks as it is written; the tool call comes last.
+					var text strings.Builder
+					for _, part := range parts[:max(len(parts)-1, 0)] {
+						text.WriteString(part.Text)
+					}
+					if err != nil || len(parts) < 2 || strings.TrimSpace(text.String()) != "Updating the item now." {
+						t.Fatalf("parts=%v, err=%v; want clean text and a new tool call", parts, err)
+					}
+					call := parts[len(parts)-1].FunctionCall
+					if call == nil || call.Name != "fixture_update" || call.Args["value"] != "sx 2" {
+						t.Fatalf("call=%v; want the same session's second answer, not the original call", call)
+					}
+				})
+			}
 		}
 	}
 }
 
-// A tool envelope after prose is recognized whatever separates the two, and while streaming the prose is shown at once and the envelope never.
+// A tool envelope after prose is recognized whatever separates the two, whether it carries tool_use(s) alone or with text, and while streaming the prose is shown at once and the envelope never.
 func TestToolUseAfterProse(t *testing.T) {
-	envelope := `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}}`
+	envelopes := []string{
+		`{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}}`,
+		`{"text":"Reading it now.","tool_use":{"name":"Read","input":{"file_path":"a.go"}}}`,
+		`{"text":"Reading both.","tool_uses":[{"name":"Read","input":{"file_path":"a.go"}}]}`,
+		`{"tool_use":{"name":"Read","input":{"file_path":"a.go"}},"text":"Reading it now."}`,
+		`{"text":"Reading it now.","tool_use":{"name":"Read","input":{"file_path":"a\.go"}}}`,
+	}
 	names := map[string]struct{}{"Read": {}}
-	for _, prose := range []string{"Reading it now.", "Reading it now. ", "Reading it now.\n", "Reading it now.\n\n", "Let me read the file:", "Let me read the file:\n", "Reading it now", "Map {a} first, then "} {
-		answer := prose + envelope
-		if !toolUseAfterProse(answer, names) {
-			t.Errorf("%q: not recognized", answer)
-		}
-		d := envelopeDecoder{toolNames: names}
-		var streamed string
-		for i := range len(answer) {
-			streamed += d.feed(answer[i : i+1])
-		}
-		if streamed != prose {
-			t.Errorf("%q: streamed %q before the turn ended, want %q", answer, streamed, prose)
-		}
-		var malformed *malformedToolUseError
-		if _, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn}); !errors.As(err, &malformed) || !malformed.afterProse {
-			t.Errorf("%q: finish err %v, want a tool call after prose", answer, err)
+	for _, envelope := range envelopes {
+		for _, prose := range []string{"Reading it now.", "Reading it now. ", "Reading it now.\n", "Reading it now.\n\n", "Let me read the file:", "Let me read the file:\n", "Reading it now", "Map {a} first, then "} {
+			answer := prose + envelope
+			if !toolUseAfterProse(answer, names) {
+				t.Errorf("%q: not recognized", answer)
+			}
+			d := envelopeDecoder{toolNames: names}
+			var streamed string
+			for i := range len(answer) {
+				streamed += d.feed(answer[i : i+1])
+			}
+			if streamed != prose {
+				t.Errorf("%q: streamed %q before the turn ended, want %q", answer, streamed, prose)
+			}
+			var malformed *malformedToolUseError
+			if _, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn}); !errors.As(err, &malformed) || !malformed.afterProse {
+				t.Errorf("%q: finish err %v, want a tool call after prose", answer, err)
+			}
 		}
 	}
 	for _, answer := range []string{
 		"Reading it now." + `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}} and more`,
+		"Reading it now." + `{"text":"x","tool_use":{"name":"Read","input":{"file_path":"a.go"}}} and more`,
 		"Reading it now." + `{"tool_use":{"name":"Read","input":"a.go"}}`,
-		"Reading it now." + `{"tool_use":{"name":"Read","input":{}},"text":"x"}`,
+		"Reading it now." + `{"text":"x","tool_use":{"name":"Read","input":"a.go"}}`,
+		"Reading it now." + `{"tool_use":{"name":"Read","input":{}},"extra":"x"}`,
+		"Reading it now." + `{"text":123,"tool_use":{"name":"Read","input":{}}}`,
+		"Reading it now." + `{"text":"only text"}`,
+		"Reading it now." + `{"text":"only text","tool_uses":[]}`,
 	} {
 		if toolUseAfterProse(answer, names) {
 			t.Errorf("%q: recognized", answer)
 		}
 	}
-	// Plain text with tools offered streams as it arrives.
+	// Plain text with tools offered streams as it arrives, including inline text-only JSON examples.
 	d := envelopeDecoder{toolNames: names}
 	if got := d.feed("A plain answer with {braces} and "); got != "A plain answer with {braces} and " {
+		t.Errorf("streamed %q", got)
+	}
+	if got := d.feed(`{"text":"example"} and `); got != `{"text":"example"} and ` {
 		t.Errorf("streamed %q", got)
 	}
 	if got := d.feed("more."); got != "more." {
 		t.Errorf("streamed %q", got)
 	}
+	if got := d.feed(` See {"text":"C:\users\a"} for `); got != ` See {"text":"C:\users\a"} for ` {
+		t.Errorf("streamed %q; a closed text-only example with a stray backslash was held", got)
+	}
+	if got := d.feed(`{"text":"C:\users","tool_use":{"name":"fixture_update","input":{}}}`); got != "" {
+		t.Errorf("streamed %q; a text+tool envelope with a stray backslash reached the screen", got)
+	}
 }
 
 func TestACPKeepsToolExamplesAsText(t *testing.T) {
 	envelope := `{"tool_use":{"name":"fixture_update","input":{}}}`
+	textEnvelope := `{"text":"x","tool_use":{"name":"fixture_update","input":{}}}`
 	offered := map[string]struct{}{"fixture_update": {}}
 	for _, tc := range []struct {
 		name, text string
 		names      map[string]struct{}
 	}{
 		{"fenced example", "Example:\n```json\n" + envelope + "\n```", offered},
+		{"fenced text+tool example", "Example:\n```json\n" + textEnvelope + "\n```", offered},
 		{"inline example", "Example: `" + envelope + "`", offered},
+		{"inline text+tool example", "Example: `" + textEnvelope + "`", offered},
 		{"plain prose", "The item was updated.", offered},
+		{"text-only json", "Example: " + `{"text":"hello"}`, offered},
 		{"unoffered name", "Example." + envelope, map[string]struct{}{"other": {}}},
+		{"unoffered text+tool name", "Example.\n\n" + textEnvelope, map[string]struct{}{"other": {}}},
 		{"tools disabled", "Example." + envelope, nil},
+		{"tools disabled text+tool", "Example.\n\n" + textEnvelope, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := envelopeDecoder{toolNames: tc.names}

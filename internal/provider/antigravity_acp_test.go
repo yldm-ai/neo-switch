@@ -491,6 +491,11 @@ func runFakeACP(mode string) {
 				if mode == "tool-after-prose" && strings.Contains(text, "put a tool call after plain text") {
 					p.answer = fmt.Sprintf(`{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
 				}
+			case "text-tool-after-prose", "text-tool-after-prose-twice":
+				p.answer = "Updating the item now.\n\n" + `{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"first"}}}`
+				if mode == "text-tool-after-prose" && strings.Contains(text, "put a tool call after plain text") {
+					p.answer = fmt.Sprintf(`{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
+				}
 			case "system-prompt-append":
 				if strings.Contains(text, "Do not answer it yet") {
 					p.answer = `{"text":"ok"}`
