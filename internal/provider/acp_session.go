@@ -31,9 +31,11 @@ import (
 
 const (
 	// acpIdleSessions is how many answered sessions one agy keeps for reuse. Sessions of a main thread are closed last.
-	acpIdleSessions = 32
-	// acpIdleTimeout is how long an answered session waits for the next request of its conversation.
+	acpIdleSessions = 64
+	// acpIdleTimeout is how long an ephemeral subagent or workflow session waits for the next request of its conversation.
 	acpIdleTimeout = 30 * time.Minute
+	// acpMainIdleTimeout is how long a main-thread or branched auxiliary session waits before expiring, covering long workflows (45-65m) and Claude Code's 1-hour cache window.
+	acpMainIdleTimeout = 2 * time.Hour
 )
 
 // acpRole is how a request may use the sessions of others.
@@ -85,7 +87,10 @@ type acpSession struct {
 	model string
 	// owner is the owner of the request the session answered last (originRole), "" when Claude Code did not say.
 	owner string
-	main  bool
+	// ccSession is the Claude Code session ID (Origin.Session), used to refresh an idle main session while its subagents or workflows are active.
+	ccSession string
+	main      bool
+	auxiliary bool
 	// key is the conversation the session holds, its last answer included (historyKey).
 	key string
 	// branch is, for a background session, the main history it continued last, which its next request extends.
@@ -306,9 +311,20 @@ func (c *acpConn) keepSession(s *acpSession) {
 		c.closeSessions([]*acpSession{s})
 		return
 	}
+	var closing []*acpSession
+	// A main thread only ever continues its newest session for a given (owner, model); close any older idle main session for the same owner+model (e.g. after rewind or edit) so orphaned main sessions do not accumulate.
+	if s.main && s.owner != "" {
+		c.idle = slices.DeleteFunc(c.idle, func(old *acpSession) bool {
+			if old.main && old.owner == s.owner && old.model == s.model {
+				closing = append(closing, old)
+				return true
+			}
+			return false
+		})
+	}
 	s.idleSince = now
 	c.idle = append(c.idle, s)
-	closing := c.expireLocked(now)
+	closing = append(closing, c.expireLocked(now)...)
 	for len(c.idle) > acpIdleSessions {
 		evict := evictionChoice(c.idle)
 		closing = append(closing, c.idle[evict])
@@ -316,6 +332,38 @@ func (c *acpConn) keepSession(s *acpSession) {
 	}
 	c.mu.Unlock()
 	go c.closeSessions(closing)
+}
+
+// touchMain refreshes idleSince on the newest idle main-thread session per model belonging to ccSession, keeping a parent session alive while its workflow agents or subagents run past acpIdleTimeout. Expired sessions are pruned first so an already-expired session is never resurrected.
+func (c *acpConn) touchMain(ccSession string) {
+	if ccSession == "" {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	expired := c.expireLocked(now)
+	newest := make(map[string]*acpSession)
+	for _, s := range c.idle {
+		if s.main && s.ccSession == ccSession {
+			if cur := newest[s.model]; cur == nil || s.idleSince.After(cur.idleSince) {
+				newest[s.model] = s
+			}
+		}
+	}
+	for _, s := range newest {
+		s.idleSince = now
+	}
+	c.mu.Unlock()
+	if len(expired) > 0 {
+		go c.closeSessions(expired)
+	}
+}
+
+func idleTimeoutFor(s *acpSession) time.Duration {
+	if s.main || s.auxiliary {
+		return acpMainIdleTimeout
+	}
+	return acpIdleTimeout
 }
 
 // evictionChoice picks the idle session to close first: the one answered longest ago, among those of main threads only when no other is left. A main thread's session is the one a person waits on, while background sessions are answered after it and would otherwise push it out.
@@ -338,7 +386,7 @@ func evictionChoice(idle []*acpSession) int {
 func (c *acpConn) expireLocked(now time.Time) []*acpSession {
 	var expired []*acpSession
 	c.idle = slices.DeleteFunc(c.idle, func(s *acpSession) bool {
-		if now.Sub(s.idleSince) > acpIdleTimeout {
+		if now.Sub(s.idleSince) > idleTimeoutFor(s) {
 			expired = append(expired, s)
 			return true
 		}
@@ -365,9 +413,11 @@ type acpExchange struct {
 	c       *acpConn
 	session *acpSession
 	// contents is the conversation the session holds, without the answer.
-	contents []*genai.Content
-	role     acpRole
-	owner    string
+	contents  []*genai.Content
+	role      acpRole
+	owner     string
+	ccSession string
+	auxiliary bool
 	// model is the model the request asked for (modelFor).
 	model string
 	// branch is the main history a background session continues from, when it started from it or caught up with it for this request; "" when it continued its own exchange.
@@ -388,7 +438,7 @@ func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
 		return
 	}
 	s := x.session
-	s.owner, s.main = x.owner, x.role == roleMain
+	s.owner, s.ccSession, s.main, s.auxiliary = x.owner, x.ccSession, x.role == roleMain, x.auxiliary
 	s.key = historyKey(append(slices.Clone(x.contents), &genai.Content{Role: genai.RoleModel, Parts: answer}))
 	if x.branch != "" {
 		s.branch = x.branch

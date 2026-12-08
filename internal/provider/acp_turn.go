@@ -377,6 +377,8 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				}
 			} else if decoder.extraBraces > 0 {
 				acpLogger.Warn("Antigravity answered with extra closing braces after the JSON envelope; keeping session", "extra_braces", decoder.extraBraces)
+			} else if decoder.repairedTail != "" {
+				acpLogger.Warn("Antigravity dropped a closing bracket at the end of a tool_uses envelope; repaired locally and keeping session", "tail_fix", decoder.repairedTail)
 			}
 			t.complete(x, acpFinalResponse(parts, x.result), decoder.answer, decoder.exact)
 			return
