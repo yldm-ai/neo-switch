@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	acp "github.com/coder/acp-go-sdk"
 	"google.golang.org/genai"
 
 	"github.com/yldm-ai/neo-switch/internal/translate"
@@ -355,13 +356,27 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				err = secondMalformed(err)
 				if out.rewrote {
 					x.session.consecutiveRepairs++
-					if x.session.consecutiveRepairs >= 2 {
+					if x.session.consecutiveRepairs+x.session.consecutiveNoEnvelope >= 2 {
 						decoder.exact = false
-						acpLogger.Warn("Closing Antigravity session after consecutive tool-call rewrites", "consecutive_rewrites", x.session.consecutiveRepairs)
+						acpLogger.Warn("Closing Antigravity session after consecutive tool-call rewrites", "consecutive_rewrites", x.session.consecutiveRepairs, "consecutive_no_envelope", x.session.consecutiveNoEnvelope)
 					}
+				} else if err == nil && decoder.exact {
+					// Local schema or ephemeral tagged-quote repair confirms the model emitted a JSON tool envelope.
+					x.session.consecutiveNoEnvelope = 0
 				}
 			} else if err == nil {
-				x.session.consecutiveRepairs = 0
+				if decoder.exact {
+					x.session.consecutiveRepairs = 0
+					x.session.consecutiveNoEnvelope = 0
+				} else if decoder.inexactReason == "no_envelope" && decoder.plainProse && !decoder.streamedMismatch && x.session.systemPrompted && x.result.StopReason == acp.StopReasonEndTurn {
+					x.session.consecutiveNoEnvelope++
+					if x.session.consecutiveNoEnvelope+x.session.consecutiveRepairs < 2 {
+						decoder.exact = true
+						acpLogger.Warn("Antigravity answered with plain prose without the JSON envelope; keeping session once and reminding on next turn")
+					} else {
+						acpLogger.Warn("Closing Antigravity session after consecutive plain-text answers without JSON envelope", "consecutive_no_envelope", x.session.consecutiveNoEnvelope, "consecutive_rewrites", x.session.consecutiveRepairs)
+					}
+				}
 			}
 			if err != nil {
 				x.end(nil, false)
@@ -369,11 +384,10 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				return
 			}
 			if !decoder.exact {
-				switch decoder.inexactReason {
-				case "trailing_after_envelope":
-					acpLogger.Warn("Antigravity answered with trailing text after the JSON envelope; session will not be reused", "trailing_bytes", decoder.trailingBytes, "trailing_kind", decoder.trailingKind)
-				case "streamed_text_mismatch":
+				if decoder.streamedMismatch {
 					acpLogger.Warn("Antigravity repaired answer omitted streamed text; session will not be reused")
+				} else if decoder.inexactReason == "trailing_after_envelope" {
+					acpLogger.Warn("Antigravity answered with trailing text after the JSON envelope; session will not be reused", "trailing_bytes", decoder.trailingBytes, "trailing_kind", decoder.trailingKind)
 				}
 			} else if decoder.extraBraces > 0 {
 				acpLogger.Warn("Antigravity answered with extra closing braces after the JSON envelope; keeping session", "extra_braces", decoder.extraBraces)

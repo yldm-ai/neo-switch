@@ -204,6 +204,7 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 		case version := <-successor:
 			// The sessions are frozen; nothing is pruned or released while the successor starts.
 			ticker.Stop()
+			server.SetKeepAlivesEnabled(false)
 			_ = listener.Close()
 			<-served
 			if answersWithin(s, successorWait) {
@@ -225,6 +226,7 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 			}
 			listener = again
 			recordFailedTakeover(s.dir, version)
+			server.SetKeepAlivesEnabled(true)
 			sessions.unfreeze()
 			endHandingOver(s.dir)
 			go func() { served <- server.Serve(listener) }()
@@ -541,6 +543,11 @@ func (s *sessionSet) freeze() (h Handover, ok bool) {
 	for project := range s.projects {
 		h.Projects = append(h.Projects, project)
 	}
+	ageMs := int64(-1)
+	if !s.lastUnplaced.IsZero() {
+		ageMs = max(int64(0), time.Since(s.lastUnplaced).Milliseconds())
+	}
+	h.UnplacedAgeMs = &ageMs
 	return h, true
 }
 
@@ -578,7 +585,15 @@ func (s *sessionSet) adopt(h *Handover, alive func(int) bool) {
 	for _, project := range h.Projects {
 		s.projects[project] = true
 	}
-	s.lastUnplaced = time.Now()
+	switch {
+	case h.UnplacedAgeMs == nil:
+		// Predecessor predates UnplacedAgeMs: keep IdleGrace so any unplaced window it served stays up.
+		s.lastUnplaced = time.Now()
+	case *h.UnplacedAgeMs < 0:
+		s.lastUnplaced = time.Time{}
+	default:
+		s.lastUnplaced = time.Now().Add(-time.Duration(*h.UnplacedAgeMs) * time.Millisecond)
+	}
 	s.save()
 }
 

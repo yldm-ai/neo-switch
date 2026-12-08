@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -127,7 +128,7 @@ func (r *promptRenderer) builder() *promptBuilder {
 	return &promptBuilder{renderer: r}
 }
 
-// acpPrompt renders the whole request as one prompt text, used for token estimation. Images become ACP image blocks sent after the text when the agent accepts them (acceptImages); the text marks where each one belongs. Attachments ACP cannot carry are marked as omitted so the model knows they existed.
+// acpPrompt renders the whole request as one prompt text, used by tests. Images become ACP image blocks sent after the text when the agent accepts them (acceptImages); the text marks where each one belongs. Attachments ACP cannot carry are marked as omitted so the model knows they existed.
 func acpPrompt(req translate.Request, acceptImages bool) (string, []acp.ContentBlock) {
 	var out strings.Builder
 	var images []acp.ContentBlock
@@ -137,6 +138,192 @@ func acpPrompt(req translate.Request, acceptImages bool) (string, []acp.ContentB
 		images = append(images, piece.images...)
 	}
 	return out.String(), images
+}
+
+const (
+	systemLabelRunes   = len("System instructions:\n")
+	toolsLabelRunes    = len("Claude Code tool definitions for context only:\n")
+	omittedAttachRunes = len("[ attachment omitted: the Antigravity ACP route cannot send it]\n")
+	toolCallHeadRunes  = len("[tool call ")
+	toolResHeadRunes   = len("[tool result ")
+)
+
+// runeCountWriter counts UTF-8 runes written to it; used only with json.NewEncoder over req.Config.Tools, which writes complete valid UTF-8 in a single Write call.
+type runeCountWriter struct {
+	runes int
+}
+
+func (w *runeCountWriter) Write(p []byte) (int, error) {
+	w.runes += utf8.RuneCount(p)
+	return len(p), nil
+}
+
+// promptTextRunes counts the UTF-8 runes of the prompt acpPrompt(req, false) would render without building the full prompt string, scanning agyCommands regexes, or marshaling tool call/result JSON maps.
+func promptTextRunes(req translate.Request) int {
+	runes := utf8.RuneCountInString(acpAnswerInstructions)
+	if req.Config != nil {
+		if req.Config.SystemInstruction != nil {
+			sysRunes := 0
+			for _, part := range req.Config.SystemInstruction.Parts {
+				if part != nil && part.Text != "" {
+					sysRunes += utf8.RuneCountInString(part.Text) + 1
+				}
+			}
+			if sysRunes > 0 {
+				runes += systemLabelRunes + sysRunes + 1
+			}
+		}
+		if len(req.Config.Tools) > 0 {
+			var w runeCountWriter
+			// Encode appends one trailing '\n', matching rawContext's string(declarations)+"\n".
+			if json.NewEncoder(&w).Encode(req.Config.Tools) == nil {
+				runes += toolsLabelRunes + w.runes + 1
+			}
+		}
+	}
+	for _, content := range req.Contents {
+		if content == nil {
+			continue
+		}
+		runes += utf8.RuneCountInString(string(content.Role)) + 2 // ":\n"
+		for _, part := range content.Parts {
+			if part == nil {
+				continue
+			}
+			if part.Text != "" {
+				runes += utf8.RuneCountInString(part.Text) + 1
+			}
+			if part.InlineData != nil {
+				runes += omittedAttachRunes + utf8.RuneCountInString(part.InlineData.MIMEType)
+			}
+			if part.FunctionCall != nil {
+				runes += toolCallHeadRunes + utf8.RuneCountInString(part.FunctionCall.Name) + 1 + jsonMapRunes(part.FunctionCall.Args) + 2
+			}
+			if part.FunctionResponse != nil {
+				runes += toolResHeadRunes + utf8.RuneCountInString(part.FunctionResponse.Name) + 1 + jsonMapRunes(part.FunctionResponse.Response) + 2
+				for _, media := range part.FunctionResponse.Parts {
+					if media != nil && media.InlineData != nil {
+						runes += omittedAttachRunes + utf8.RuneCountInString(media.InlineData.MIMEType)
+					}
+				}
+			}
+		}
+		runes += 2 // "\n\n"
+	}
+	return runes
+}
+
+func jsonMapRunes(m map[string]any) int {
+	if m == nil {
+		return 4 // null
+	}
+	n := 2 // {}
+	first := true
+	for k, v := range m {
+		if !first {
+			n++
+		}
+		first = false
+		n += jsonStringRunes(k) + 1 + jsonValueRunes(v)
+	}
+	return n
+}
+
+func jsonValueRunes(v any) int {
+	switch val := v.(type) {
+	case nil:
+		return 4
+	case bool:
+		if val {
+			return 4
+		}
+		return 5
+	case string:
+		return jsonStringRunes(val)
+	case float64:
+		return jsonFloatRunes(val)
+	case float32:
+		return jsonFloatRunes(float64(val))
+	case int:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], int64(val), 10))
+	case int64:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], val, 10))
+	case int32:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], int64(val), 10))
+	case uint:
+		var buf [24]byte
+		return len(strconv.AppendUint(buf[:0], uint64(val), 10))
+	case uint64:
+		var buf [24]byte
+		return len(strconv.AppendUint(buf[:0], val, 10))
+	case json.Number:
+		if val == "" {
+			return 1
+		}
+		return utf8.RuneCountInString(string(val))
+	case []any:
+		if val == nil {
+			return 4
+		}
+		n := 2 // []
+		for i, item := range val {
+			if i > 0 {
+				n++
+			}
+			n += jsonValueRunes(item)
+		}
+		return n
+	case map[string]any:
+		return jsonMapRunes(val)
+	default:
+		if b, err := json.Marshal(v); err == nil {
+			return utf8.RuneCount(b)
+		}
+		return 0
+	}
+}
+
+// jsonStringRunes counts the UTF-8 runes encoding/json.Marshal produces for s (with default HTML escaping).
+func jsonStringRunes(s string) int {
+	n := 2 // surrounding quotes
+	for _, r := range s {
+		switch r {
+		case '"', '\\', '\n', '\r', '\t':
+			n += 2
+		case '<', '>', '&', ' ', ' ':
+			n += 6
+		default:
+			if r < 0x20 {
+				n += 6
+			} else {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func jsonFloatRunes(f float64) int {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
+	}
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	var buf [32]byte
+	b := strconv.AppendFloat(buf[:0], f, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		n := len(b)
+		if n >= 4 && b[n-4] == 'e' && (b[n-3] == '+' || b[n-3] == '-') && b[n-2] == '0' {
+			return n - 1
+		}
+	}
+	return len(b)
 }
 
 // conversationPieces renders the request for a session that holds nothing yet: system instructions, tool definitions, then every message. The tool definitions come before the messages so that the newest message ends the prompt.
@@ -339,10 +526,29 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 type answerParseDetail struct {
 	exact         bool
 	inexactReason string
+	plainProse    bool
 	extraBraces   int
 	repairedTail  string
 	trailingBytes int
 	trailingKind  string
+}
+
+// isPlainProseNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope, excluding fenced blocks, bare JSON objects/arrays/strings, or any embedded {"tool_use": / {"tool_uses": / {"text": fragment that may represent an unexecuted tool call or leaked envelope.
+func isPlainProseNoEnvelope(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	switch trimmed[0] {
+	case '{', '`', '[', '"':
+		return false
+	}
+	for i := strings.IndexByte(trimmed, '{'); i >= 0; i = nextByte(trimmed, i, '{') {
+		if toolEnvelopeStart.MatchString(trimmed[i:]) {
+			return false
+		}
+	}
+	return true
 }
 
 var (
@@ -426,7 +632,7 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 	}
 	if len(envelopes) == 0 {
 		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
-		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope"}, nil
+		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope", plainProse: isPlainProseNoEnvelope(raw)}, nil
 	}
 	detail := answerParseDetail{exact: complete && len(envelopes) == 1, repairedTail: repairedTail}
 	if len(envelopes) > 1 {
@@ -938,14 +1144,16 @@ type envelopeDecoder struct {
 	mode          envelopeMode
 	pos           int
 	emitted       strings.Builder
-	answer        []*genai.Part
-	exact         bool
-	inexactReason string
-	extraBraces   int
-	repairedTail  string
-	trailingBytes int
-	trailingKind  string
-	toolNames     map[string]struct{}
+	answer           []*genai.Part
+	exact            bool
+	inexactReason    string
+	plainProse       bool
+	streamedMismatch bool
+	extraBraces      int
+	repairedTail     string
+	trailingBytes    int
+	trailingKind     string
+	toolNames        map[string]struct{}
 }
 
 // feed adds a chunk and returns the text that can be shown now.
@@ -1086,7 +1294,8 @@ func decodeJSONStringBody(body string) (string, error) {
 // finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope matching any text already streamed to Claude Code.
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
 	parts, detail, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
-	d.answer, d.exact, d.inexactReason = parts, detail.exact, detail.inexactReason
+	d.answer, d.exact, d.inexactReason, d.plainProse = parts, detail.exact, detail.inexactReason, detail.plainProse
+	d.streamedMismatch = false
 	d.extraBraces, d.repairedTail, d.trailingBytes, d.trailingKind = detail.extraBraces, detail.repairedTail, detail.trailingBytes, detail.trailingKind
 	if err != nil || d.emitted.Len() == 0 {
 		return parts, err
@@ -1108,6 +1317,7 @@ func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, erro
 	}
 	if !matched {
 		d.exact = false
+		d.streamedMismatch = true
 		if d.inexactReason == "" {
 			d.inexactReason = "streamed_text_mismatch"
 		}

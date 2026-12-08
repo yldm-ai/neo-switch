@@ -251,7 +251,7 @@ func runFakeACP(mode string) {
 				methods = append(methods, map[string]any{"id": "terminal-login", "name": "Log in from the terminal", "type": "terminal", "args": []string{"--login"}, "env": map[string]string{"FAKE_SIGN_IN_ENV": "set"}})
 			}
 			agentCaps := map[string]any{"promptCapabilities": map[string]bool{"image": mode != "no-image"}}
-			if mode == "system-prompt-append" {
+			if mode == "system-prompt-append" || mode == "plain-prose-reuse" {
 				agentCaps["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]bool{"append": true}}}
 			}
 			reply(map[string]any{
@@ -551,6 +551,23 @@ func runFakeACP(mode string) {
 					p.answer = `{"tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
 				default:
 					p.answer = fmt.Sprintf(`{"text":"%s %d %s"}`, p.sid, sessionPrompts[p.sid], level)
+				}
+			case "plain-prose-reuse":
+				// Exercises plain-prose no_envelope session reuse, next-turn reminder, and combined repair+no_envelope cap.
+				last := text
+				if idx := strings.LastIndex(text, "USER:\n"); idx >= 0 {
+					last = text[idx:]
+				}
+				switch {
+				case strings.Contains(text, "was not valid JSON"):
+					p.answer = fmt.Sprintf(`{"tool_use":{"name":"Bash","input":{"command":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
+				case strings.Contains(last, "trigger-malformed"):
+					p.answer = `{"tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
+				case strings.Contains(last, "trigger-plain"):
+					p.answer = "Here is the plain answer without JSON."
+				default:
+					hasReminder := strings.Contains(text, "Reminder: return exactly one JSON object")
+					p.answer = fmt.Sprintf(`{"text":"%s %d reminder=%v"}`, p.sid, sessionPrompts[p.sid], hasReminder)
 				}
 			case "text-tool-malformed-drop-text":
 				// Streams text before a malformed tool call, then omits "text" on the repair turn.

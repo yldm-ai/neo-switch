@@ -57,6 +57,8 @@ type Handover struct {
 	PIDs     []int             `json:"pids"`
 	OptIns   map[string]*optIn `json:"opt_ins"`
 	Projects []string          `json:"projects"`
+	// UnplacedAgeMs is how long ago the predecessor saw an unplaced session, in milliseconds (computed monotonically in freeze): nil from older daemons that did not send it (adopt falls back to IdleGrace from now), negative when no unplaced session was seen.
+	UnplacedAgeMs *int64 `json:"unplaced_age_ms,omitempty"`
 }
 
 type handoverRequest struct {

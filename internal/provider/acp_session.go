@@ -81,8 +81,10 @@ type acpSession struct {
 	level acp.SessionConfigValueId
 	// defaultLevel is the session's initial thought_level advertised by agy, used to restore the default after low-thinking replay chunks, low-thinking tool-call repairs, or when a later turn clears ThinkingLevel.
 	defaultLevel acp.SessionConfigValueId
-	// consecutiveRepairs counts back-to-back turns that needed an in-session tool-call rewrite; reset to 0 on a clean turn (left unchanged on local schema or ephemeral tagged-quote repairs that do not prompt the session), and capped to close sessions stuck in formatting drift.
+	// consecutiveRepairs counts back-to-back turns that needed an in-session tool-call rewrite; reset to 0 on an originally clean envelope turn (left unchanged on local schema or ephemeral tagged-quote repairs that do not prompt the session), and combined with consecutiveNoEnvelope to close sessions stuck in formatting drift.
 	consecutiveRepairs int
+	// consecutiveNoEnvelope counts back-to-back plain-prose turns that omitted the JSON envelope; a single plain-prose slip under systemPrompted keeps the session with a next-turn reminder, while a second consecutive format-drift turn closes the session.
+	consecutiveNoEnvelope int
 	// model is the model that answers the session; a request continues only a session of the model it asks for.
 	model string
 	// owner is the owner of the request the session answered last (originRole), "" when Claude Code did not say.

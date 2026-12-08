@@ -729,3 +729,274 @@ func TestACPClosesSessionAfterTwoConsecutiveRepairs(t *testing.T) {
 		t.Fatalf("session %s was reused after 2 consecutive repairs", sid1)
 	}
 }
+
+func TestIsPlainProseNoEnvelope(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"plain prose", "Here is the answer.", true},
+		{"prose with normal json map", `Step 1: use {"a": 1} as the payload.`, true},
+		{"multiline prose", "Summary:\n- first item\n- second item", true},
+		{"empty", "", false},
+		{"whitespace", "   \n\t  ", false},
+		{"fenced json", "```json\n{\"text\":\"hi\"}\n```", false},
+		{"fenced non-json", "```\nhello\n```", false},
+		{"leading brace broken", `{broken`, false},
+		{"leading brace json", `{"text":"hi"}`, false},
+		{"leading bracket", `[{"name":"Read","input":{}}]`, false},
+		{"leading quote", `"hello"`, false},
+		{"prose plus fenced tool call", "Let me check.\n```json\n{\"tool_use\":{\"name\":\"Read\",\"input\":{\"file_path\":\"a.go\"}}}\n```", false},
+		{"prose plus tool call plus trailing prose", `Checking now. {"tool_use":{"name":"Read","input":{"file_path":"a.go"}}} Done.`, false},
+		{"prose plus malformed tool call", `Checking now. {"tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`, false},
+		{"prose plus unoffered tool call", `Checking now. {"tool_use":{"name":"Grep","input":{"pattern":"x"}}}`, false},
+		{"prose plus tool_uses", `Checking now. {"tool_uses":[{"name":"Read","input":{"file_path":"a.go"}}]}`, false},
+		{"prose plus leaked text envelope", `Checking now. {"text":"Hello"}`, false},
+		{"prose plus spaced leaked text envelope", `Checking now. { "text" : "Hello" }`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPlainProseNoEnvelope(tc.raw); got != tc.want {
+				t.Fatalf("isPlainProseNoEnvelope(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestACPPlainProseSingleTurnKeepAndCrossCounterCap(t *testing.T) {
+	t.Run("single plain prose keeps session and sends reminder then resets", func(t *testing.T) {
+		a := newFakeACP(t, "plain-prose-reuse")
+		req1 := textRequest("trigger-plain")
+		resp1, err := a.Generate(context.Background(), req1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got1 := resp1.Candidates[0].Content.Parts[0].Text
+		if got1 != "Here is the plain answer without JSON." {
+			t.Fatalf("turn1=%q", got1)
+		}
+
+		req2 := translate.Request{
+			Contents: append(slices.Clone(req1.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp1.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "normal"}}},
+			),
+		}
+		resp2, err := a.Generate(context.Background(), req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields2 := strings.Fields(resp2.Candidates[0].Content.Parts[0].Text)
+		if len(fields2) != 3 || fields2[1] != "2" || fields2[2] != "reminder=true" {
+			t.Fatalf("turn2=%v, want reused session at prompt 2 with reminder=true", fields2)
+		}
+		sid1 := fields2[0]
+
+		req3 := translate.Request{
+			Contents: append(slices.Clone(req2.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp2.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "normal2"}}},
+			),
+		}
+		resp3, err := a.Generate(context.Background(), req3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields3 := strings.Fields(resp3.Candidates[0].Content.Parts[0].Text)
+		if len(fields3) != 3 || fields3[0] != sid1 || fields3[1] != "3" || fields3[2] != "reminder=false" {
+			t.Fatalf("turn3=%v, want same session %s at prompt 3 with reminder=false", fields3, sid1)
+		}
+	})
+
+	t.Run("two consecutive plain prose turns close session", func(t *testing.T) {
+		a := newFakeACP(t, "plain-prose-reuse")
+		req0 := textRequest("normal")
+		resp0, err := a.Generate(context.Background(), req0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid1 := strings.Fields(resp0.Candidates[0].Content.Parts[0].Text)[0]
+
+		req1 := translate.Request{
+			Contents: append(slices.Clone(req0.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp0.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "trigger-plain"}}},
+			),
+		}
+		resp1, err := a.Generate(context.Background(), req1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req2 := translate.Request{
+			Contents: append(slices.Clone(req1.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp1.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "trigger-plain"}}},
+			),
+		}
+		resp2, err := a.Generate(context.Background(), req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req3 := translate.Request{
+			Contents: append(slices.Clone(req2.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp2.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "normal"}}},
+			),
+		}
+		resp3, err := a.Generate(context.Background(), req3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields3 := strings.Fields(resp3.Candidates[0].Content.Parts[0].Text)
+		if len(fields3) != 3 || fields3[0] == sid1 || fields3[1] != "1" {
+			t.Fatalf("turn3=%v, want fresh session (not %s) at prompt 1", fields3, sid1)
+		}
+	})
+
+	t.Run("plain prose followed by malformed tool rewrite closes session", func(t *testing.T) {
+		a := newFakeACP(t, "plain-prose-reuse")
+		req0 := textRequest("normal")
+		resp0, err := a.Generate(context.Background(), req0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid1 := strings.Fields(resp0.Candidates[0].Content.Parts[0].Text)[0]
+
+		req1 := translate.Request{
+			Contents: append(slices.Clone(req0.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp0.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "trigger-plain"}}},
+			),
+		}
+		resp1, err := a.Generate(context.Background(), req1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req2 := translate.Request{
+			Contents: append(slices.Clone(req1.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp1.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "trigger-malformed"}}},
+			),
+		}
+		resp2, err := a.Generate(context.Background(), req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		call2 := resp2.Candidates[0].Content.Parts[0].FunctionCall
+		if call2 == nil {
+			t.Fatalf("turn2 parts=%#v, want FunctionCall", resp2.Candidates[0].Content.Parts)
+		}
+		fields2 := strings.Fields(call2.Args["command"].(string))
+		if len(fields2) != 2 || fields2[0] != sid1 || fields2[1] != "4" {
+			t.Fatalf("turn2=%v, want repaired call on %s at prompt 4", fields2, sid1)
+		}
+
+		req3 := translate.Request{
+			Contents: append(slices.Clone(req2.Contents),
+				&genai.Content{Role: genai.RoleModel, Parts: resp2.Candidates[0].Content.Parts},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{ID: call2.ID, Name: "Bash", Response: map[string]any{"output": "ok"}}},
+				}},
+			),
+		}
+		resp3, err := a.Generate(context.Background(), req3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields3 := strings.Fields(resp3.Candidates[0].Content.Parts[0].Text)
+		if len(fields3) != 3 || fields3[0] == sid1 || fields3[1] != "1" {
+			t.Fatalf("turn3=%v, want fresh session (not %s) at prompt 1 after plain+rewrite", fields3, sid1)
+		}
+	})
+}
+
+func TestPromptTextRunesMatchesACPPrompt(t *testing.T) {
+	cases := []struct {
+		name string
+		req  translate.Request
+	}{
+		{"empty", translate.Request{}},
+		{"empty system parts only", translate.Request{
+			Config: &genai.GenerateContentConfig{
+				SystemInstruction: &genai.Content{Parts: []*genai.Part{nil, {Text: ""}}},
+			},
+		}},
+		{"system tools and rich history", translate.Request{
+			Config: &genai.GenerateContentConfig{
+				SystemInstruction: &genai.Content{Parts: []*genai.Part{{Text: "System prompt 中文 🚀"}, {Text: "Second line"}}},
+				Tools: []*genai.Tool{{
+					FunctionDeclarations: []*genai.FunctionDeclaration{{
+						Name:        "Read",
+						Description: "Read a file with <tags> & quotes \"ok\"",
+					}},
+				}},
+			},
+			Contents: []*genai.Content{
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					nil,
+					{Text: "Hello 中文 🚀 <tag>&\"quote\"  \x00\x07\n\t" + string([]byte{0xff, 0xfe, 'a'})},
+					{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}}},
+				}},
+				{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Thought: true, Text: "thinking 中文"},
+					{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "NoArgs", Args: nil}},
+					{FunctionCall: &genai.FunctionCall{ID: "c2", Name: "EmptyArgs", Args: map[string]any{}}},
+					{FunctionCall: &genai.FunctionCall{ID: "c3", Name: "Edit", Args: map[string]any{
+						"str":    "line1\n<>&  \x01\"\\中文🚀" + string([]byte{0xff}),
+						"bTrue":  true,
+						"bFalse": false,
+						"nilVal": nil,
+						"zero":   0.0,
+						"intF":   42.0,
+						"tiny":   1e-7,
+						"huge":   1e22,
+						"neg":    -3.14159,
+						"int":    int(-17),
+						"int64":  int64(1234567890123),
+						"uint64": uint64(42),
+						"num":    json.Number("98765.4321"),
+						"slice":  []any{1.0, "two", nil, map[string]any{"k": "v"}},
+						"nested": map[string]any{"empty": []any{}, "sub": map[string]any{}},
+					}}},
+				}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{
+						ID:       "c3",
+						Name:     "Edit",
+						Response: map[string]any{"output": "ok <done>", "lines": []any{1, 2, 3}},
+						Parts: []*genai.FunctionResponsePart{
+							nil,
+							{InlineData: &genai.FunctionResponseBlob{MIMEType: "application/pdf", Data: []byte{4, 5}}},
+						},
+					}},
+				}},
+			},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt, _ := acpPrompt(tc.req, false)
+			want := len([]rune(prompt))
+			got := promptTextRunes(tc.req)
+			if got != want {
+				t.Fatalf("promptTextRunes = %d, want %d", got, want)
+			}
+		})
+	}
+
+	// Without Config.Tools, promptTextRunes must do zero heap allocations.
+	noToolsReq := cases[2].req
+	noToolsReq.Config = &genai.GenerateContentConfig{SystemInstruction: cases[2].req.Config.SystemInstruction}
+	allocs := testing.AllocsPerRun(100, func() {
+		if promptTextRunes(noToolsReq) <= 0 {
+			t.Fatal("unexpected non-positive rune count")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("promptTextRunes allocs = %v, want 0", allocs)
+	}
+}
