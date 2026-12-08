@@ -556,23 +556,32 @@ func isPlainProseNoEnvelope(raw string) bool {
 var (
 	// toolUsesArrayStart matches the start of an envelope whose tool_uses field is a JSON array.
 	toolUsesArrayStart = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_uses"\s*:\s*\[`)
+	// toolUsesObjectStart matches the start of an envelope whose tool_use or tool_uses field is a JSON object.
+	toolUsesObjectStart = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_uses?"\s*:\s*\{`)
 	// toolUsesMissingBraceTail matches a tool_uses array ending in `]}` where one closing brace may be missing before `]`.
 	toolUsesMissingBraceTail = regexp.MustCompile(`(\]\s*\})\s*$`)
 	// toolUsesMissingBracketTail matches a tool_uses array ending in `}}}` where the closing `]` may be missing before the final `}`.
 	toolUsesMissingBracketTail = regexp.MustCompile(`\}\s*\}\s*(\})\s*$`)
+	// toolUsesExtraBracketTail matches a tool_use(s) object ending in `}]}` where an unmatched `]` was written before the final `}`.
+	toolUsesExtraBracketTail = regexp.MustCompile(`\}\s*(\])\s*\}\s*$`)
 )
 
-// repairToolUsesArrayTail fixes a single missing closing brace before `]}` (`}]}` -> `}}]}`) or a single missing `]` before the final `}` (`}}}` -> `}}]}`) on a `tool_uses:[...]` envelope. Callers must verify the repaired string decodes cleanly as one complete envelope with valid tool calls.
+// repairToolUsesArrayTail fixes a single bracket slip at the end of a tool envelope: a missing `}` before `]}` (`}]}` -> `}}]}`) or missing `]` before the final `}` (`}}}` -> `}}]}`) on a `tool_uses:[...]` array, or an unmatched `]` before the final `}` (`}]}` -> `}}`) on a `tool_use(s):{...}` object. Callers must verify the repaired string decodes cleanly as one complete envelope with valid tool calls.
 func repairToolUsesArrayTail(s string) (fixed, kind string, ok bool) {
 	trimmed := strings.TrimSpace(s)
-	if !toolUsesArrayStart.MatchString(trimmed) {
+	if toolUsesArrayStart.MatchString(trimmed) {
+		if loc := toolUsesMissingBraceTail.FindStringSubmatchIndex(trimmed); loc != nil {
+			return trimmed[:loc[2]] + "}" + trimmed[loc[2]:], "missing_brace", true
+		}
+		if loc := toolUsesMissingBracketTail.FindStringSubmatchIndex(trimmed); loc != nil {
+			return trimmed[:loc[2]] + "]" + trimmed[loc[2]:], "missing_bracket", true
+		}
 		return "", "", false
 	}
-	if loc := toolUsesMissingBraceTail.FindStringSubmatchIndex(trimmed); loc != nil {
-		return trimmed[:loc[2]] + "}" + trimmed[loc[2]:], "missing_brace", true
-	}
-	if loc := toolUsesMissingBracketTail.FindStringSubmatchIndex(trimmed); loc != nil {
-		return trimmed[:loc[2]] + "]" + trimmed[loc[2]:], "missing_bracket", true
+	if toolUsesObjectStart.MatchString(trimmed) {
+		if loc := toolUsesExtraBracketTail.FindStringSubmatchIndex(trimmed); loc != nil {
+			return trimmed[:loc[2]] + trimmed[loc[3]:], "extra_bracket", true
+		}
 	}
 	return "", "", false
 }
