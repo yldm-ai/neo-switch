@@ -315,6 +315,24 @@ func TestParseAnswerDetailRepairsToolUsesArrayTail(t *testing.T) {
 			"missing_brace",
 			1,
 		},
+		{
+			"tool_uses object form with stray closing bracket",
+			`{"tool_uses":{"name":"Write","input":{"file_path":"a.go","content":"package main\n"}}]}`,
+			"extra_bracket",
+			1,
+		},
+		{
+			"tool_use object form with leading text and stray closing bracket",
+			`{"text":"Writing.","tool_use":{"name":"Write","input":{"file_path":"a.go","content":"ok"}}]}`,
+			"extra_bracket",
+			1,
+		},
+		{
+			"tool_uses input-first object form with stray closing bracket before final brace",
+			`{"tool_uses":{"input":{"file_path":"a.go","content":"ok"},"name":"Write"}]}`,
+			"extra_bracket",
+			1,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parts, detail, err := parseAnswerDetail(tc.raw)
@@ -341,6 +359,8 @@ func TestParseAnswerDetailRepairsToolUsesArrayTail(t *testing.T) {
 		{"missing quote + missing bracket", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.json","content":"{"a":"b"}}}`},
 		{"truncated EOF", `{"tool_uses":[{"name":"Edit","input":{"file_path":"a.go"`},
 		{"tool_uses object form not array", `{"tool_uses":{"name":"Edit","input":{"file_path":"a.go"}}`},
+		{"tool_uses object form with stray bracket and missing quote", `{"tool_uses":{"name":"Write","input":{"file_path":"a.json","content":"{"a":"b"}}}]}`},
+		{"tool_uses object form with two stray brackets", `{"tool_uses":{"name":"Write","input":{"file_path":"a.go","content":"ok"}}]]}`},
 	} {
 		t.Run("refuse "+bad.name, func(t *testing.T) {
 			if _, _, err := parseAnswerDetail(bad.raw); err == nil {
