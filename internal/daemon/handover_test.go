@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -298,5 +299,98 @@ func TestTakeoverLockIsRemovedOnlyByItsHolder(t *testing.T) {
 	release()
 	if _, err := os.Stat(takeoverLockPath(dir)); err != nil {
 		t.Fatal("release removed a lock this process no longer held")
+	}
+}
+
+func TestHandoverPreservesUnplacedStateAndExitsWithoutIdleGrace(t *testing.T) {
+	s := testState(t)
+	procs := &fakeProcs{alive: map[int]bool{100: true}}
+	opts := Options{StartupGrace: time.Minute, IdleGrace: time.Hour, PollInterval: 20 * time.Millisecond, Alive: procs.Alive}
+	old := opts
+	old.Version = "v0.4.5"
+	_, oldDone := runDaemon(t, s, http.NotFoundHandler(), old)
+	waitVersion(t, s, "v0.4.5")
+	if _, err := Attach(s, 100, "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	next := opts
+	next.Version, next.TakeOver = "v0.4.6", true
+	_, nextDone := runDaemon(t, s, http.NotFoundHandler(), next)
+	waitVersion(t, s, "v0.4.6")
+	select {
+	case err := <-oldDone:
+		if !errors.Is(err, ErrHandedOver) {
+			t.Fatalf("predecessor ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("predecessor kept running after handing over")
+	}
+
+	procs.set(100, false)
+	select {
+	case err := <-nextDone:
+		if err != nil {
+			t.Fatalf("successor ended with %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("successor waited for IdleGrace despite predecessor having no unplaced requests")
+	}
+}
+
+func TestAdoptUnplacedAgeMs(t *testing.T) {
+	alive := func(int) bool { return true }
+
+	sLegacy := newSessionSet(t.TempDir(), nil)
+	sLegacy.adopt(&Handover{}, alive)
+	if sLegacy.lastUnplaced.IsZero() || time.Since(sLegacy.lastUnplaced) > 2*time.Second {
+		t.Fatalf("nil UnplacedAgeMs: lastUnplaced=%v, want ~now", sLegacy.lastUnplaced)
+	}
+
+	neg := int64(-1)
+	sNone := newSessionSet(t.TempDir(), nil)
+	sNone.adopt(&Handover{UnplacedAgeMs: &neg}, alive)
+	if !sNone.lastUnplaced.IsZero() {
+		t.Fatalf("UnplacedAgeMs=-1: lastUnplaced=%v, want zero", sNone.lastUnplaced)
+	}
+
+	age := int64(5000)
+	sAged := newSessionSet(t.TempDir(), nil)
+	sAged.adopt(&Handover{UnplacedAgeMs: &age}, alive)
+	delta := time.Since(sAged.lastUnplaced)
+	if delta < 4*time.Second || delta > 7*time.Second {
+		t.Fatalf("UnplacedAgeMs=5000: age=%v, want ~5s", delta)
+	}
+}
+
+func TestFrozenRouterRejectsPostFreezeRequest(t *testing.T) {
+	sessions := newSessionSet(t.TempDir(), nil)
+	sessions.add(attachRequest{PID: 100})
+	if _, ok := sessions.freeze(); !ok {
+		t.Fatal("freeze refused")
+	}
+	shouldNotRun := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("frozen router forwarded a post-freeze request")
+	})
+	rt := &router{
+		state:       State{Listen: "127.0.0.1:12345", Token: "tok"},
+		sessions:    sessions,
+		gemini:      shouldNotRun,
+		passthrough: shouldNotRun,
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://127.0.0.1:12345/v1/messages", strings.NewReader("{}"))
+	req.Host = "127.0.0.1:12345"
+	req.Header.Set(TokenHeader, "tok")
+	req.Header.Set(sessionHeader, "unplaced-session")
+	rec := httptest.NewRecorder()
+	rt.ServeHTTP(rec, req)
+	if rec.Code != 529 {
+		t.Fatalf("status=%d, want 529", rec.Code)
+	}
+	if got := rec.Header().Get("Connection"); got != "close" {
+		t.Fatalf("Connection=%q, want close", got)
+	}
+	if !sessions.lastUnplaced.IsZero() {
+		t.Fatalf("frozen router mutated lastUnplaced to %v", sessions.lastUnplaced)
 	}
 }

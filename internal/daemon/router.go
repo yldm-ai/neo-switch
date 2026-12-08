@@ -33,6 +33,14 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Header.Del(TokenHeader)
+	if rt.sessions.isFrozen() {
+		// Handing over: close keep-alive connections and ask the client to retry on the successor so unplaced-session state is never lost on the predecessor.
+		w.Header().Set("Connection", "close")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(529)
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "overloaded_error", "message": "NeoSwitch is handing over to a newer daemon; retrying on the successor."}})
+		return
+	}
 	if rt.sessions.sawRequest(r.Header.Get(sessionHeader)) && modelRequest(r) {
 		if rt.passthrough != nil {
 			if check, body := autoModeCheck(r); check {

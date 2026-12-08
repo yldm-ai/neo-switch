@@ -269,8 +269,7 @@ func (a *AntigravityACP) CountTokens(ctx context.Context, req translate.Request)
 }
 
 func promptTextTokens(req translate.Request) int {
-	text, _ := acpPrompt(req, false)
-	return len([]rune(text)) / 4
+	return promptTextRunes(req) / 4
 }
 
 // maxOverheadLearnTokens bounds the estimated size of a fresh request used to learn promptOverhead. With the slim neoswitch agent (~0.5k-1k overhead), a large prompt's character-count estimate error would swamp the real overhead.
@@ -490,6 +489,9 @@ const acpContinued = "The conversation so far is in the previous messages of thi
 // acpBranchContinued opens the prompt of a background session that answered an earlier background request of Claude Code's.
 const acpBranchContinued = "Your last exchange in this session was a separate background request from Claude Code, not part of the conversation; disregard it and what it asked for. The conversation continues below from where it was before that request, followed by a new request.\n\n"
 
+// acpEnvelopeReminder nudges a continued session back to the JSON envelope format after a single plain-prose answer.
+const acpEnvelopeReminder = "Reminder: return exactly one JSON object and no markdown ({\"text\":\"...\"} or {\"tool_uses\":[...]}).\n\n"
+
 // continuation claims the idle session the request may continue (see acp_session.go), given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. It leaves x.session nil when there is none.
 func (a *AntigravityACP) continuation(x *acpExchange, req translate.Request, keys []string) ([]acpPiece, string) {
 	n := len(req.Contents)
@@ -511,6 +513,9 @@ func (a *AntigravityACP) continuation(x *acpExchange, req translate.Request, key
 	if from < n-1 {
 		continued = acpBranchContinued
 		x.branch = keys[n-1]
+	}
+	if s.consecutiveNoEnvelope > 0 {
+		continued += acpEnvelopeReminder
 	}
 	rawSystem, rawTools := rawContext(req)
 	systemKey, toolsKey := textKey(rawSystem), textKey(rawTools)
