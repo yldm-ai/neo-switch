@@ -127,8 +127,10 @@ func runFakeACP(mode string) {
 		sessionPrompts = map[string]int{}
 		// models is the model each session selected.
 		models = map[string]string{}
-		// systemPrompts records _meta.antigravity.systemPrompt.append sent on session/new.
+		// systemPrompts records _meta.antigravity.systemPrompt.append sent on session/new or session/fork.
 		systemPrompts = map[string]string{}
+		// forkParents maps a forked session ID to the source session ID passed to session/fork.
+		forkParents = map[string]string{}
 	)
 	update := func(sid, kind, text string) {
 		send(map[string]any{"method": "session/update", "params": map[string]any{
@@ -251,8 +253,11 @@ func runFakeACP(mode string) {
 				methods = append(methods, map[string]any{"id": "terminal-login", "name": "Log in from the terminal", "type": "terminal", "args": []string{"--login"}, "env": map[string]string{"FAKE_SIGN_IN_ENV": "set"}})
 			}
 			agentCaps := map[string]any{"promptCapabilities": map[string]bool{"image": mode != "no-image"}}
-			if mode == "system-prompt-append" || mode == "plain-prose-reuse" {
+			if mode == "system-prompt-append" || mode == "plain-prose-reuse" || mode == "fork-history" || mode == "fork-fail" {
 				agentCaps["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]bool{"append": true}}}
+			}
+			if mode == "fork-history" || mode == "fork-fail" {
+				agentCaps["sessionCapabilities"] = map[string]any{"fork": map[string]any{}}
 			}
 			reply(map[string]any{
 				"protocolVersion":   1,
@@ -279,7 +284,7 @@ func runFakeACP(mode string) {
 			result := map[string]any{"sessionId": sid}
 			var options []any
 			switch mode {
-			case "no-models":
+			case "no-models", "offline-empty-catalog":
 			case "grouped-models":
 				options = append(options, map[string]any{
 					"type": "select", "id": "model", "name": "Model", "currentValue": fakeModels[0],
@@ -319,6 +324,30 @@ func runFakeACP(mode string) {
 					},
 				}})
 			}
+		case "session/fork":
+			if mode == "fork-fail" {
+				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32002, "message": "source session not found"}})
+				continue
+			}
+			sessions++
+			sid := "s" + strings.Repeat("x", sessions)
+			forkParents[sid] = params.SessionID
+			systemPrompts[sid] = params.Meta.Antigravity.SystemPrompt.Append
+			modelList := fakeModels
+			if raw := strings.TrimSpace(os.Getenv("FAKE_ACP_MODELS")); raw != "" {
+				modelList = strings.Split(raw, ",")
+			}
+			var choices []any
+			for _, model := range modelList {
+				choices = append(choices, map[string]string{"value": model, "name": model})
+			}
+			reply(map[string]any{
+				"sessionId": sid,
+				"configOptions": []any{
+					map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": modelList[0], "options": choices},
+					map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "high", "options": []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}}},
+				},
+			})
 		case "session/set_config_option":
 			var option struct {
 				SessionID string `json:"sessionId"`
@@ -329,15 +358,23 @@ func runFakeACP(mode string) {
 			if option.ConfigID == "thought_level" {
 				levels[option.SessionID] = option.Value
 			}
-			if option.ConfigID == "model" && mode == "model" {
-				// Like agy, the options after selecting a model are that model's: the flash model offers no high thought level.
-				models[option.SessionID] = option.Value
-				choices := []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}}
-				if option.Value == "gemini-a-flash" {
-					choices = choices[:1]
+			if option.ConfigID == "model" {
+				if mode == "offline-empty-catalog" {
+					send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32602, "message": "Unknown model ID: " + option.Value}})
+					continue
 				}
-				reply(map[string]any{"configOptions": []any{map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "low", "options": choices}}})
-				continue
+				if mode == "model" || mode == "fork-history" || mode == "fork-fail" {
+					models[option.SessionID] = option.Value
+				}
+				if mode == "model" {
+					// Like agy, the options after selecting a model are that model's: the flash model offers no high thought level.
+					choices := []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}}
+					if option.Value == "gemini-a-flash" {
+						choices = choices[:1]
+					}
+					reply(map[string]any{"configOptions": []any{map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "low", "options": choices}}})
+					continue
+				}
 			}
 			reply(map[string]any{})
 		case "session/close":
@@ -437,6 +474,20 @@ func runFakeACP(mode string) {
 					continue
 				}
 				p.answer = fmt.Sprintf(`{"text":"%s %d %d"}`, p.sid, sessionPrompts[p.sid], len(text))
+			case "not-found-on-reuse":
+				if sessionPrompts[p.sid] >= 2 {
+					p.answer = "⚠ NOT_FOUND (code 404): Requested entity was not found."
+				} else {
+					p.answer = fmt.Sprintf(`{"text":"%s %d %d"}`, p.sid, sessionPrompts[p.sid], len(text))
+				}
+			case "not-found-always":
+				p.answer = "⚠ NOT_FOUND (code 404): Requested entity was not found."
+			case "fork-history", "fork-fail":
+				parent := forkParents[p.sid]
+				if parent == "" {
+					parent = "none"
+				}
+				p.answer = fmt.Sprintf(`{"text":"%s %d %d model=%s parent=%s sys=%v tools_removed=%v"}`, p.sid, sessionPrompts[p.sid], len(text), models[p.sid], parent, systemPrompts[p.sid] != "", strings.Contains(text, "Claude Code tools are not available"))
 			case "exit":
 				os.Exit(1)
 			case "hang":

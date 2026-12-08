@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -561,4 +562,148 @@ func TestACPStaleSessionDetectionAndTransparentRetry(t *testing.T) {
 	if h2.session == h1.session || h2.prompts != 1 {
 		t.Fatalf("expected transparent fresh session after stale rejection, got %+v after %+v", h2, h1)
 	}
+}
+
+func TestACPSessionForkAuxiliaryCrossModelAndFallback(t *testing.T) {
+	parseForkText := func(t *testing.T, resp *genai.GenerateContentResponse) (sid string, prompts, promptLen int, attrs map[string]string) {
+		t.Helper()
+		fields := strings.Fields(generatedText(t, resp))
+		if len(fields) < 7 {
+			t.Fatalf("unexpected fork-history answer: %q", generatedText(t, resp))
+		}
+		sid = fields[0]
+		_, _ = fmt.Sscanf(fields[1], "%d", &prompts)
+		_, _ = fmt.Sscanf(fields[2], "%d", &promptLen)
+		attrs = map[string]string{}
+		for _, f := range fields[3:] {
+			if k, v, ok := strings.Cut(f, "="); ok {
+				attrs[k] = v
+			}
+		}
+		return sid, prompts, promptLen, attrs
+	}
+
+	t.Run("forks idle main session for same-model and cross-model auxiliary requests without polluting main", func(t *testing.T) {
+		a := newFakeACP(t, "fork-history")
+		a.background = "gemini-a-flash"
+		a.backgroundExplicit = true
+		bigBody := strings.Repeat("history-payload ", 300)
+		r1 := from(toolsRequest(bigBody, "Read"), "main", "main")
+		resp1, err := a.Generate(context.Background(), r1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1, p1, len1, attrs1 := parseForkText(t, resp1)
+		if p1 != 1 || attrs1["parent"] != "none" || attrs1["sys"] != "true" {
+			t.Fatalf("main turn 1: sid=%s p=%d attrs=%v", s1, p1, attrs1)
+		}
+
+		// Same-model auxiliary summary-extraction with tools: forks s1 without replaying bigBody.
+		rAux := from(continueWith(r1, generatedText(t, resp1), "extract memory"), "auxiliary", "summary-extraction")
+		respAux, err := a.Generate(context.Background(), rAux)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAux, pAux, lenAux, attrsAux := parseForkText(t, respAux)
+		if sAux == s1 || pAux != 1 || attrsAux["parent"] != s1 || attrsAux["model"] != a.model || attrsAux["sys"] != "true" || attrsAux["tools_removed"] != "false" {
+			t.Fatalf("aux summary fork: sid=%s p=%d attrs=%v, want fork of %s on %s", sAux, pAux, attrsAux, s1, a.model)
+		}
+		if lenAux >= len1/2 {
+			t.Fatalf("aux summary fork sent %d bytes (turn 1 was %d), expected incremental prompt without replay", lenAux, len1)
+		}
+
+		// Cross-model background followup-generation (no tools): forks s1, switches to background model, notes tools removed.
+		rFollow := from(continueWith(r1, generatedText(t, resp1), "suggest next prompt"), "auxiliary", "followup-generation")
+		rFollow.Config = nil
+		respFollow, err := a.Generate(context.Background(), rFollow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sFollow, pFollow, lenFollow, attrsFollow := parseForkText(t, respFollow)
+		if sFollow == s1 || pFollow != 1 || attrsFollow["parent"] != s1 || attrsFollow["model"] != "gemini-a-flash" || attrsFollow["sys"] != "true" || attrsFollow["tools_removed"] != "true" {
+			t.Fatalf("followup fork: sid=%s p=%d attrs=%v, want fork of %s on gemini-a-flash with tools_removed=true", sFollow, pFollow, attrsFollow, s1)
+		}
+		if lenFollow >= len1/2 {
+			t.Fatalf("followup fork sent %d bytes (turn 1 was %d), expected incremental prompt", lenFollow, len1)
+		}
+
+		// Main turn 2 still reuses original s1 cleanly.
+		r2 := from(continueWith(r1, generatedText(t, resp1), "main turn 2"), "main", "main")
+		resp2, err := a.Generate(context.Background(), r2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, p2, _, attrs2 := parseForkText(t, resp2)
+		if s2 != s1 || p2 != 2 || attrs2["parent"] != "none" {
+			t.Fatalf("main turn 2: sid=%s p=%d attrs=%v, want original %s at prompt 2", s2, p2, attrs2, s1)
+		}
+
+		// Second summary-extraction reuses its own forked session sAux via s.branch instead of creating a new fork.
+		rAux2 := from(continueWith(r2, generatedText(t, resp2), "extract memory 2"), "auxiliary", "summary-extraction")
+		respAux2, err := a.Generate(context.Background(), rAux2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAux2, pAux2, _, _ := parseForkText(t, respAux2)
+		if sAux2 != sAux || pAux2 != 2 {
+			t.Fatalf("aux summary turn 2: sid=%s p=%d, want reused %s at prompt 2", sAux2, pAux2, sAux)
+		}
+	})
+
+	t.Run("falls back cleanly to fresh session when session/fork fails", func(t *testing.T) {
+		a := newFakeACP(t, "fork-fail")
+		r1 := from(toolsRequest("hello world", "Read"), "main", "main")
+		resp1, err := a.Generate(context.Background(), r1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1, _, _, _ := parseForkText(t, resp1)
+
+		rAux := from(continueWith(r1, generatedText(t, resp1), "extract memory"), "auxiliary", "summary-extraction")
+		respAux, err := a.Generate(context.Background(), rAux)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAux, pAux, _, attrsAux := parseForkText(t, respAux)
+		if sAux == s1 || pAux != 1 || attrsAux["parent"] != "none" {
+			t.Fatalf("fork fallback: sid=%s p=%d attrs=%v, want fresh non-forked session", sAux, pAux, attrsAux)
+		}
+	})
+
+	t.Run("claim waits while idle source session is being forked", func(t *testing.T) {
+		c := &acpConn{sessionFork: true}
+		c.cond = sync.NewCond(&c.mu)
+		contents := []*genai.Content{
+			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "u1"}}},
+			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "a1"}}},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "u2"}}},
+		}
+		keys := historyKeys(contents)
+		s := &acpSession{id: "main-1", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", key: keys[2], idleSince: time.Now()}
+		c.idle = []*acpSession{s}
+
+		src, fromIdx, release := c.acquireForkSource(keys, "cc1", "m1")
+		if src != s || fromIdx != 2 {
+			t.Fatalf("acquireForkSource: src=%v from=%d", src, fromIdx)
+		}
+		claimed := make(chan *acpSession, 1)
+		go func() {
+			got, _, _ := c.claim(keys, roleMain, "cc1\x00main", "m1")
+			claimed <- got
+		}()
+		select {
+		case got := <-claimed:
+			t.Fatalf("claim returned %v while fork was still in progress", got)
+		case <-time.After(30 * time.Millisecond):
+		}
+		release()
+		select {
+		case got := <-claimed:
+			if got != s {
+				t.Fatalf("claim returned %v, want %v", got, s)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("claim did not unblock after fork release")
+		}
+	})
 }

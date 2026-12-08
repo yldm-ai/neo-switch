@@ -98,8 +98,8 @@ func contextPieces(system, tools string, updated bool) []acpPiece {
 	return pieces
 }
 
-// contextPiecesForContinuation labels changed system instructions and tool definitions for a continued session. When systemAppended is true, system holds only the suffix appended since the previous prompt rather than a full replacement.
-func contextPiecesForContinuation(system string, systemAppended bool, tools string) []acpPiece {
+// contextPiecesForContinuation labels changed system instructions and tool definitions for a continued session. When systemAppended is true, system holds only the suffix appended since the previous prompt rather than a full replacement. When toolsRemoved is true, the earlier session held tool definitions that this request no longer offers.
+func contextPiecesForContinuation(system string, systemAppended bool, tools string, toolsRemoved bool) []acpPiece {
 	var pieces []acpPiece
 	if system != "" {
 		label := "Updated system instructions, replacing the earlier ones:\n"
@@ -110,6 +110,8 @@ func contextPiecesForContinuation(system string, systemAppended bool, tools stri
 	}
 	if tools != "" {
 		pieces = append(pieces, acpPiece{text: "Updated Claude Code tool definitions, replacing the earlier ones:\n" + tools + "\n"})
+	} else if toolsRemoved {
+		pieces = append(pieces, acpPiece{text: "Claude Code tools are not available for this request; answer with text only ({\"text\":\"...\"}).\n\n"})
 	}
 	return pieces
 }

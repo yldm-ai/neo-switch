@@ -275,8 +275,8 @@ func promptTextTokens(req translate.Request) int {
 // maxOverheadLearnTokens bounds the estimated size of a fresh request used to learn promptOverhead. With the slim neoswitch agent (~0.5k-1k overhead), a large prompt's character-count estimate error would swamp the real overhead.
 const maxOverheadLearnTokens = 4000
 
-// run sends the request to agy and passes each chunk of the answer to onText (and, when onThought is non-nil, each reasoning chunk to onThought) as it arrives. It continues the session holding the request's conversation when there is one, and otherwise opens a new session that reads the whole conversation, in several prompts when it is too long for one. The caller ends the returned exchange; when run fails, it has already closed the session and released agy. When ctx ends first, the prompt is cancelled in agy.
-func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText, onThought func(string)) (*acpExchange, error) {
+// run sends the request to agy and passes each chunk of the answer to onText (and, when onThought is non-nil, each reasoning chunk to onThought) as it arrives. onReset, when non-nil, clears any buffered (unstreamed) text in the caller's decoder before retrying a stale reused session on a fresh one. It continues or forks a session holding the request's conversation when there is one, and otherwise opens a new session that reads the whole conversation, in several prompts when it is too long for one. The caller ends the returned exchange; when run fails, it has already closed the session and released agy. When ctx ends first, the prompt is cancelled in agy.
+func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText, onThought func(string), onReset func()) (*acpExchange, error) {
 	if a.unguarded.Load() {
 		return nil, unguardedError
 	}
@@ -295,7 +295,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 	}
 	x.role, x.owner = originRole(req.Origin)
 	keys := historyKeys(req.Contents)
-	pieces, continued := a.continuation(x, req, keys)
+	pieces, continued := a.continuation(ctx, x, req, keys, isBg)
 	fresh := x.session == nil
 	for attempt := 0; attempt < 2; attempt++ {
 		if fresh {
@@ -345,7 +345,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			finalLevel = x.session.defaultLevel
 		}
 		canRestore := finalLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, finalLevel)
-		var emitted atomic.Bool
+		var emittedText, emittedThought atomic.Bool
 		var staleErr *staleACPSessionError
 		retriedStale := false
 		for i, prompt := range prompts {
@@ -354,7 +354,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				if onText != nil {
 					textSink = func(s string) {
 						if s != "" {
-							emitted.Store(true)
+							emittedText.Store(true)
 						}
 						onText(s)
 					}
@@ -362,7 +362,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				if req.IncludeThoughts && onThought != nil {
 					thoughtSink = func(s string) {
 						if s != "" {
-							emitted.Store(true)
+							emittedThought.Store(true)
 						}
 						onThought(s)
 					}
@@ -376,8 +376,11 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				promptLevel = finalLevel
 			}
 			if x.result, err = a.prompt(ctx, c, x.session, prompt, promptLevel, answerUpdates(textSink, thoughtSink)); err != nil {
-				if !fresh && attempt == 0 && i == 0 && !emitted.Load() && errors.As(err, &staleErr) {
-					acpLogger.Warn("Antigravity reused session was rejected as stale; starting a fresh session", "class", req.Origin.Class, "kind", req.Origin.Kind)
+				if !fresh && attempt == 0 && i == 0 && errors.As(err, &staleErr) && !emittedThought.Load() && (!emittedText.Load() || staleErr.fromErrorLine) {
+					acpLogger.Warn("Antigravity reused session was rejected as stale; starting a fresh session", "class", req.Origin.Class, "kind", req.Origin.Kind, "from_error_line", staleErr.fromErrorLine)
+					if onReset != nil {
+						onReset()
+					}
 					stale := x.session
 					go c.closeSessions([]*acpSession{stale})
 					x.session = nil
@@ -492,8 +495,8 @@ const acpBranchContinued = "Your last exchange in this session was a separate ba
 // acpEnvelopeReminder nudges a continued session back to the JSON envelope format after a single plain-prose answer.
 const acpEnvelopeReminder = "Reminder: return exactly one JSON object and no markdown ({\"text\":\"...\"} or {\"tool_uses\":[...]}).\n\n"
 
-// continuation claims the idle session the request may continue (see acp_session.go), given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. It leaves x.session nil when there is none.
-func (a *AntigravityACP) continuation(x *acpExchange, req translate.Request, keys []string) ([]acpPiece, string) {
+// continuation claims the idle session the request may continue (or forks a matching idle session when agy advertises session/fork), given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. It leaves x.session nil when there is none.
+func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req translate.Request, keys []string, isBg bool) ([]acpPiece, string) {
 	n := len(req.Contents)
 	if n < 2 {
 		x.reuseMiss = "first_turn"
@@ -504,14 +507,37 @@ func (a *AntigravityACP) continuation(x *acpExchange, req translate.Request, key
 		return nil, ""
 	}
 	s, from, miss := x.c.claim(keys, x.role, x.owner, x.model)
+	forked := false
+	if s == nil && x.c.sessionFork {
+		if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model); src != nil {
+			kind := sessionModelMain
+			if isBg && x.model != a.model {
+				kind = sessionModelBackground
+			}
+			var clone *acpSession
+			var err error
+			func() {
+				defer release()
+				clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, kind)
+			}()
+			if err != nil {
+				acpLogger.Warn("Antigravity session fork failed; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
+			} else {
+				s, from, forked = clone, srcFrom, true
+				x.model = s.model
+			}
+		}
+	}
 	if s == nil {
 		x.reuseMiss = miss
 		return nil, ""
 	}
 	x.session = s
 	continued := acpContinued
-	if from < n-1 {
+	if !forked && from < n-1 {
 		continued = acpBranchContinued
+		x.branch = keys[n-1]
+	} else if forked && x.role == roleOther {
 		x.branch = keys[n-1]
 	}
 	if s.consecutiveNoEnvelope > 0 {
@@ -533,12 +559,13 @@ func (a *AntigravityACP) continuation(x *acpExchange, req translate.Request, key
 			systemAppended = true
 		}
 	}
+	toolsRemoved := toolsKey != s.tools && rawTools == ""
 	if toolsKey == s.tools {
 		rawTools = ""
 	}
 	s.system, s.systemText, s.tools = systemKey, rawSystem, toolsKey
 	system, tools := neutralizeContext(rawSystemToSend, rawTools)
-	pieces := contextPiecesForContinuation(system, systemAppended, tools)
+	pieces := contextPiecesForContinuation(system, systemAppended, tools, toolsRemoved)
 	r := &promptRenderer{acceptImages: x.c.imagePrompts}
 	for _, content := range req.Contents[from:] {
 		pieces = append(pieces, r.entry(content))
@@ -561,32 +588,31 @@ const (
 	sessionModelSafeguardExplicit
 )
 
-// newSession opens a session answering with model. When systemPrompt is non-empty and agy advertises _meta.antigravity.systemPrompt.append, it is attached on session/new so agy pins it in the session's system prompt; it must be NeoSwitch's own text, never Claude Code's (see acpAnswerInstructions). Every newSession resolves the connection's background model against agy's advertised catalog once so background and safeguard requests pick an offered fast model without failing or falling back unnecessarily.
-func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, systemPrompt string, kind sessionModelKind) (*acpSession, error) {
-	req := acp.NewSessionRequest{Cwd: a.cwd, McpServers: []acp.McpServer{}}
-	systemPrompted := c.systemPromptAppend && systemPrompt != ""
-	if systemPrompted {
-		meta, err := acp.NewMeta(map[string]any{
-			"antigravity": map[string]any{
-				"systemPrompt": map[string]any{
-					"append": systemPrompt,
-				},
+func systemPromptMeta(systemPrompt string) (acp.Meta, error) {
+	meta, err := acp.NewMeta(map[string]any{
+		"antigravity": map[string]any{
+			"systemPrompt": map[string]any{
+				"append": systemPrompt,
 			},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("encode Antigravity systemPrompt meta: %w", err)
-		}
-		req.Meta = meta
-	}
-	session, err := c.conn.NewSession(ctx, req)
+		},
+	})
 	if err != nil {
-		return nil, a.requestError(ctx, c, "create Antigravity ACP session", err)
+		return nil, fmt.Errorf("encode Antigravity systemPrompt meta: %w", err)
 	}
-	if session.SessionId == "" {
-		return nil, errors.New("Antigravity ACP returned no session ID")
+	return meta, nil
+}
+
+func isUnknownModelRPCError(err error) bool {
+	var rpcErr *acp.RequestError
+	if !errors.As(err, &rpcErr) {
+		return false
 	}
-	s := &acpSession{id: session.SessionId, options: session.ConfigOptions, systemPrompted: systemPrompted}
-	offered := modelIDs(session.ConfigOptions)
+	return strings.Contains(strings.ToLower(rpcErr.Message), "unknown model")
+}
+
+// configureSessionModel validates and selects model on a newly created or forked session, updating its config options and default thought level.
+func (a *AntigravityACP) configureSessionModel(ctx context.Context, c *acpConn, s *acpSession, model string, kind sessionModelKind) error {
+	offered := modelIDs(s.options)
 	resolvedBg, _ := c.resolveBackground(offered, a.model, a.backgroundCandidates())
 	switch kind {
 	case sessionModelBackground:
@@ -610,14 +636,22 @@ func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, syst
 	// agy offers each account the models of its plan. A model outside them fails every request alike, so it is reported as unavailable, which Claude Code shows as it is, rather than as an error worth retrying.
 	if len(offered) > 0 && !slices.Contains(offered, model) {
 		c.closeSessions([]*acpSession{s})
-		return nil, &translate.UnavailableError{Message: ModelNotOfferedMessage(model, offered) + " Run /neoswitch:off to continue this session on Claude."}
+		return &translate.UnavailableError{Message: ModelNotOfferedMessage(model, offered) + " Run /neoswitch:off to continue this session on Claude."}
 	}
 	selected, err := c.conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{ValueId: &acp.SetSessionConfigOptionValueId{
 		SessionId: s.id, ConfigId: acpModel, Value: acp.SessionConfigValueId(model),
 	}})
 	if err != nil {
 		c.closeSessions([]*acpSession{s})
-		return nil, a.requestErrorFor(ctx, c, model, "select Antigravity model "+model, err)
+		if len(offered) == 0 && isUnknownModelRPCError(err) && ctx.Err() == nil {
+			select {
+			case <-c.conn.Done():
+			default:
+				acpLogger.Warn("Antigravity advertised no models and rejected model selection; upstream may be offline", "model", model, "error", err)
+				return &translate.RetryableError{Message: "Antigravity could not load the account's available models (it may be offline or unable to reach Google). Check the network connection and try again, or run /neoswitch:off to continue this session on Claude."}
+			}
+		}
+		return a.requestErrorFor(ctx, c, model, "select Antigravity model "+model, err)
 	}
 	s.model = model
 	// The options depend on the model: some models offer no xhigh thought level, for one.
@@ -625,6 +659,66 @@ func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, syst
 		s.options = selected.ConfigOptions
 	}
 	s.defaultLevel = currentConfigValue(s.options, acpThoughtLevel)
+	return nil
+}
+
+// newSession opens a session answering with model. When systemPrompt is non-empty and agy advertises _meta.antigravity.systemPrompt.append, it is attached on session/new so agy pins it in the session's system prompt; it must be NeoSwitch's own text, never Claude Code's (see acpAnswerInstructions). Every newSession resolves the connection's background model against agy's advertised catalog once so background and safeguard requests pick an offered fast model without failing or falling back unnecessarily.
+func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, systemPrompt string, kind sessionModelKind) (*acpSession, error) {
+	req := acp.NewSessionRequest{Cwd: a.cwd, McpServers: []acp.McpServer{}}
+	systemPrompted := c.systemPromptAppend && systemPrompt != ""
+	if systemPrompted {
+		meta, err := systemPromptMeta(systemPrompt)
+		if err != nil {
+			return nil, err
+		}
+		req.Meta = meta
+	}
+	session, err := c.conn.NewSession(ctx, req)
+	if err != nil {
+		return nil, a.requestError(ctx, c, "create Antigravity ACP session", err)
+	}
+	if session.SessionId == "" {
+		return nil, errors.New("Antigravity ACP returned no session ID")
+	}
+	s := &acpSession{id: session.SessionId, options: session.ConfigOptions, systemPrompted: systemPrompted}
+	if err := a.configureSessionModel(ctx, c, s, model, kind); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// forkSession clones src via ACP session/fork so auxiliary or cross-model requests inherit its conversation without replaying history. agy requires _meta.antigravity.systemPrompt.append on session/fork as well to preserve pinned envelope instructions.
+func (a *AntigravityACP) forkSession(ctx context.Context, c *acpConn, src *acpSession, model, systemPrompt string, kind sessionModelKind) (*acpSession, error) {
+	forkCtx, cancel := context.WithTimeout(ctx, acpForkTimeout)
+	defer cancel()
+	req := acp.UnstableForkSessionRequest{SessionId: src.id, Cwd: a.cwd, McpServers: []acp.McpServer{}}
+	systemPrompted := c.systemPromptAppend && systemPrompt != ""
+	if systemPrompted {
+		meta, err := systemPromptMeta(systemPrompt)
+		if err != nil {
+			return nil, err
+		}
+		req.Meta = meta
+	}
+	forked, err := c.conn.UnstableForkSession(forkCtx, req)
+	if err != nil {
+		return nil, err
+	}
+	if forked.SessionId == "" {
+		return nil, errors.New("Antigravity ACP fork returned no session ID")
+	}
+	s := &acpSession{
+		id:                    forked.SessionId,
+		options:               forked.ConfigOptions,
+		systemPrompted:        systemPrompted,
+		system:                src.system,
+		systemText:            src.systemText,
+		tools:                 src.tools,
+		consecutiveNoEnvelope: src.consecutiveNoEnvelope,
+	}
+	if err := a.configureSessionModel(forkCtx, c, s, model, kind); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -733,9 +827,10 @@ func (a *AntigravityACP) requestError(ctx context.Context, c *acpConn, action st
 	return a.requestErrorFor(ctx, c, a.model, action, err)
 }
 
-// staleACPSessionError marks an RPC error indicating agy rejected a reused session ID (e.g. expired or unknown), carrying the translated error to return if no retry is permitted.
+// staleACPSessionError marks an RPC or error-line failure indicating agy or Google rejected a reused session or its upstream entity (e.g. expired, unknown, or NOT_FOUND 404), carrying the translated error to return if no retry is permitted. When fromErrorLine is true, the error arrived via agy's warning line, which envelopeDecoder buffered without streaming text to Claude Code.
 type staleACPSessionError struct {
-	wrapped error
+	wrapped       error
+	fromErrorLine bool
 }
 
 func (e *staleACPSessionError) Error() string { return e.wrapped.Error() }
@@ -870,6 +965,11 @@ func agyAnswerError(answer, model string) error {
 		return classified
 	}
 	switch {
+	case code == http.StatusNotFound:
+		return &staleACPSessionError{
+			fromErrorLine: true,
+			wrapped:       &translate.RetryableError{Message: fmt.Sprintf("Google could not find the upstream session or entity for this request. Antigravity said: %q. Retrying.", reason)},
+		}
 	case code >= 500:
 		return &translate.RetryableError{Message: fmt.Sprintf("Google could not answer this request for now. Antigravity said: %q. Try again in a moment, or run /neoswitch:off to continue this session on Claude.", reason)}
 	default:
@@ -997,6 +1097,7 @@ func (a *AntigravityACP) connection(ctx context.Context) (*acpConn, error) {
 	}
 	c.imagePrompts = init.AgentCapabilities.PromptCapabilities.Image
 	c.systemPromptAppend = supportsSystemPromptAppend(init)
+	c.sessionFork = init.AgentCapabilities.SessionCapabilities.Fork != nil
 	a.conn = c
 	c.acquire()
 	return c, nil
@@ -1033,6 +1134,8 @@ const (
 	acpAuthRequired = -32000
 	// acpCloseTimeout bounds the session/close and session/cancel messages sent after a request has ended.
 	acpCloseTimeout = 5 * time.Second
+	// acpForkTimeout bounds a local session/fork RPC before falling back to a fresh session.
+	acpForkTimeout = 10 * time.Second
 	// acpStuckAfter is how long agy must have been silent on every session before a timed-out request restarts it.
 	acpStuckAfter = time.Minute
 	// acpThoughtLevel is agy's session config option for reasoning depth (low, medium, high, xhigh).
@@ -1118,10 +1221,12 @@ type acpConn struct {
 	conn               *acp.ClientSideConnection
 	imagePrompts       bool
 	systemPromptAppend bool
+	sessionFork        bool
 
 	started time.Time
 
-	mu    sync.Mutex
+	mu   sync.Mutex
+	cond *sync.Cond
 	sinks map[acp.SessionId]func(acp.SessionUpdate)
 	// idle holds answered sessions waiting for the next request of their conversation.
 	idle []*acpSession
@@ -1178,6 +1283,7 @@ func startACP(path, agent, cwd string) (*acpConn, error) {
 		return nil, fmt.Errorf("start Antigravity ACP: %w", err)
 	}
 	c := &acpConn{cmd: cmd, workspace: cwd, started: time.Now(), sinks: map[acp.SessionId]func(acp.SessionUpdate){}}
+	c.cond = sync.NewCond(&c.mu)
 	c.conn = acp.NewClientSideConnection(c, stdin, stdout)
 	c.conn.SetLogger(acpLogger)
 	return c, nil
@@ -1390,8 +1496,9 @@ func (q *chunkQueue[T]) drain() []T {
 	return chunks
 }
 
-// acpChunk is one streamed piece of the answer, or of the reasoning before it.
+// acpChunk is one streamed piece of the answer, of the reasoning before it, or a reset signal clearing buffered unstreamed text before retrying a stale session.
 type acpChunk struct {
 	thought bool
+	reset   bool
 	text    string
 }

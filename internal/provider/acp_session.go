@@ -98,6 +98,8 @@ type acpSession struct {
 	// branch is, for a background session, the main history it continued last, which its next request extends.
 	branch    string
 	idleSince time.Time
+	// forking counts in-flight session/fork RPCs cloning this idle session; guarded by c.mu so the source is neither claimed, mutated, expired, nor evicted while being cloned.
+	forking int
 
 	// toolCalls holds the observed IDs. A false value means agy reported a terminal rejection before dispatch.
 	toolMu    sync.Mutex
@@ -224,8 +226,12 @@ func textKey(text string) string {
 // claim removes and returns the idle session a request may continue, with how many of the request's messages it holds already, and when none matches, a short reason for logs; nil when there is none. keys are the request's historyKeys. Sessions idle for longer than acpIdleTimeout are closed on the way.
 func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpSession, int, string) {
 	c.mu.Lock()
-	expired := c.expireLocked(time.Now())
-	defer func() { go c.closeSessions(expired) }()
+	var expired []*acpSession
+	defer func() {
+		if len(expired) > 0 {
+			go c.closeSessions(expired)
+		}
+	}()
 	defer c.mu.Unlock()
 	held := len(keys) - 2 // every message but the new one
 	matchesRole := func(s *acpSession) bool {
@@ -239,32 +245,52 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 		}
 		return false
 	}
-	for i, s := range c.idle {
-		if s.key != keys[held] || s.model != model {
-			continue
-		}
-		if matchesRole(s) {
-			c.idle = slices.Delete(c.idle, i, i+1)
-			return s, held, ""
-		}
-	}
+	var at map[string]int
 	if role == roleOther {
-		// A background session continues from the main history it branched from, when this request extends it; the longest such history wins.
-		at := make(map[string]int, len(keys))
+		at = make(map[string]int, len(keys))
 		for m, key := range keys[:held+1] {
 			at[key] = m
 		}
-		best, from := -1, 0
+	}
+	for {
+		expired = append(expired, c.expireLocked(time.Now())...)
+		waitForFork := false
 		for i, s := range c.idle {
-			if m, ok := at[s.branch]; ok && s.owner == owner && s.model == model && s.branch != "" && m > from {
-				best, from = i, m
+			if s.key != keys[held] || s.model != model {
+				continue
+			}
+			if matchesRole(s) {
+				if s.forking > 0 && c.cond != nil {
+					waitForFork = true
+					break
+				}
+				c.idle = slices.Delete(c.idle, i, i+1)
+				return s, held, ""
 			}
 		}
-		if best >= 0 {
-			s := c.idle[best]
-			c.idle = slices.Delete(c.idle, best, best+1)
-			return s, from, ""
+		if waitForFork {
+			c.cond.Wait()
+			continue
 		}
+		if role == roleOther {
+			// A background session continues from the main history it branched from, when this request extends it; the longest such history wins.
+			best, from := -1, 0
+			for i, s := range c.idle {
+				if m, ok := at[s.branch]; ok && s.owner == owner && s.model == model && s.branch != "" && m > from {
+					best, from = i, m
+				}
+			}
+			if best >= 0 {
+				s := c.idle[best]
+				if s.forking > 0 && c.cond != nil {
+					c.cond.Wait()
+					continue
+				}
+				c.idle = slices.Delete(c.idle, best, best+1)
+				return s, from, ""
+			}
+		}
+		break
 	}
 	for _, s := range expired {
 		if s.key == keys[held] && s.model == model && matchesRole(s) {
@@ -298,6 +324,84 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 	}
 }
 
+// acquireForkSource finds the best idle session whose exact conversation key matches a prefix of keys (at least one full user+model exchange) and pins it against claim/mutation/eviction until release runs. It matches s.key directly (never s.branch) so forked sessions never inherit unrelated background exchanges.
+func (c *acpConn) acquireForkSource(keys []string, ccSession, model string) (*acpSession, int, func()) {
+	held := len(keys) - 2
+	if !c.sessionFork || held < 2 {
+		return nil, 0, nil
+	}
+	c.mu.Lock()
+	if c.retired {
+		c.mu.Unlock()
+		return nil, 0, nil
+	}
+	if c.conn != nil {
+		select {
+		case <-c.conn.Done():
+			c.mu.Unlock()
+			return nil, 0, nil
+		default:
+		}
+	}
+	expired := c.expireLocked(time.Now())
+	at := make(map[string]int, held-1)
+	for m := 2; m <= held; m++ {
+		at[keys[m]] = m
+	}
+	var best *acpSession
+	bestFrom := 0
+	for _, s := range c.idle {
+		m, ok := at[s.key]
+		if !ok {
+			continue
+		}
+		if best == nil || betterForkSource(s, best, m, bestFrom, ccSession, model) {
+			best, bestFrom = s, m
+		}
+	}
+	if best == nil {
+		c.mu.Unlock()
+		if len(expired) > 0 {
+			go c.closeSessions(expired)
+		}
+		return nil, 0, nil
+	}
+	best.forking++
+	c.mu.Unlock()
+	if len(expired) > 0 {
+		go c.closeSessions(expired)
+	}
+	release := func() {
+		c.mu.Lock()
+		best.forking--
+		if c.cond != nil {
+			c.cond.Broadcast()
+		}
+		c.mu.Unlock()
+	}
+	return best, bestFrom, release
+}
+
+func betterForkSource(s, best *acpSession, m, bestFrom int, ccSession, model string) bool {
+	if m != bestFrom {
+		return m > bestFrom
+	}
+	sameCC := ccSession != "" && s.ccSession == ccSession
+	bestCC := ccSession != "" && best.ccSession == ccSession
+	if sameCC != bestCC {
+		return sameCC
+	}
+	sameModel := s.model == model
+	bestModel := best.model == model
+	if sameModel != bestModel {
+		return sameModel
+	}
+	if s.main != best.main {
+		return s.main
+	}
+	return s.idleSince.After(best.idleSince)
+}
+
 // keepSession files an answered session for the next request of its conversation. A connection that is retired or has exited keeps nothing. Over acpIdleSessions, the session answered longest ago is closed, those of main threads last.
 func (c *acpConn) keepSession(s *acpSession) {
 	now := time.Now()
@@ -317,7 +421,7 @@ func (c *acpConn) keepSession(s *acpSession) {
 	// A main thread only ever continues its newest session for a given (owner, model); close any older idle main session for the same owner+model (e.g. after rewind or edit) so orphaned main sessions do not accumulate.
 	if s.main && s.owner != "" {
 		c.idle = slices.DeleteFunc(c.idle, func(old *acpSession) bool {
-			if old.main && old.owner == s.owner && old.model == s.model {
+			if old.main && old.owner == s.owner && old.model == s.model && old.forking == 0 {
 				closing = append(closing, old)
 				return true
 			}
@@ -329,6 +433,9 @@ func (c *acpConn) keepSession(s *acpSession) {
 	closing = append(closing, c.expireLocked(now)...)
 	for len(c.idle) > acpIdleSessions {
 		evict := evictionChoice(c.idle)
+		if evict < 0 {
+			break
+		}
 		closing = append(closing, c.idle[evict])
 		c.idle = slices.Delete(c.idle, evict, evict+1)
 	}
@@ -368,10 +475,17 @@ func idleTimeoutFor(s *acpSession) time.Duration {
 	return acpIdleTimeout
 }
 
-// evictionChoice picks the idle session to close first: the one answered longest ago, among those of main threads only when no other is left. A main thread's session is the one a person waits on, while background sessions are answered after it and would otherwise push it out.
+// evictionChoice picks the idle session to close first: the one answered longest ago, among those of main threads only when no other is left, skipping any session currently being forked. Returns -1 when every idle session is pinned by an active fork.
 func evictionChoice(idle []*acpSession) int {
-	choice := 0
+	choice := -1
 	for i, s := range idle {
+		if s.forking > 0 {
+			continue
+		}
+		if choice < 0 {
+			choice = i
+			continue
+		}
 		if s.main != idle[choice].main {
 			if !s.main {
 				choice = i
@@ -388,7 +502,7 @@ func evictionChoice(idle []*acpSession) int {
 func (c *acpConn) expireLocked(now time.Time) []*acpSession {
 	var expired []*acpSession
 	c.idle = slices.DeleteFunc(c.idle, func(s *acpSession) bool {
-		if now.Sub(s.idleSince) > idleTimeoutFor(s) {
+		if s.forking == 0 && now.Sub(s.idleSince) > idleTimeoutFor(s) {
 			expired = append(expired, s)
 			return true
 		}
