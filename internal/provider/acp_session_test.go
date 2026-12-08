@@ -501,3 +501,64 @@ func TestEvictionClosesMainThreadSessionsLast(t *testing.T) {
 		t.Fatalf("evicted %s", got)
 	}
 }
+
+func TestACPSessionTTLAndTouchMain(t *testing.T) {
+	now := time.Now()
+	c := &acpConn{
+		idle: []*acpSession{
+			// Subagent with branch still expires at acpIdleTimeout (30m), NOT 2h.
+			{id: "sub-35m", owner: "cc1\x00agent\x00a1", ccSession: "cc1", branch: "k1", model: "m1", idleSince: now.Add(-35 * time.Minute)},
+			// Main and auxiliary survive 45m (< 2h).
+			{id: "main-45m", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", idleSince: now.Add(-45 * time.Minute)},
+			{id: "aux-45m", owner: "cc1\x00auxiliary\x00summary-extraction", ccSession: "cc1", auxiliary: true, branch: "k1", model: "m1", idleSince: now.Add(-45 * time.Minute)},
+			// Already expired main (> 2h) must be pruned, never resurrected by touchMain.
+			{id: "main-expired", owner: "cc2\x00main", ccSession: "cc2", main: true, model: "m1", idleSince: now.Add(-acpMainIdleTimeout - time.Minute)},
+		},
+	}
+	c.touchMain("cc1")
+	c.touchMain("cc2")
+	c.touchMain("") // empty ccSession must be a no-op
+
+	got := map[acp.SessionId]*acpSession{}
+	for _, s := range c.idle {
+		got[s.id] = s
+	}
+	if got["sub-35m"] != nil {
+		t.Fatal("subagent idle 35m must expire at acpIdleTimeout even when branch is set")
+	}
+	if got["main-expired"] != nil {
+		t.Fatal("already-expired main session must not be resurrected by touchMain")
+	}
+	if got["aux-45m"] == nil {
+		t.Fatal("auxiliary session idle 45m should survive under acpMainIdleTimeout")
+	}
+	if got["main-45m"] == nil || time.Since(got["main-45m"].idleSince) > 5*time.Second {
+		t.Fatalf("main-45m should have been refreshed by touchMain, got %+v", got["main-45m"])
+	}
+}
+
+func TestACPStaleSessionDetectionAndTransparentRetry(t *testing.T) {
+	// Unit check on stale RPC error classification.
+	if !isStaleSessionRPCError(&acp.RequestError{Code: -32602, Message: "session not found"}, "m1") {
+		t.Fatal("expected session not found to classify as stale")
+	}
+	if isStaleSessionRPCError(&acp.RequestError{Code: acpAuthRequired, Message: "session expired"}, "m1") {
+		t.Fatal("auth required must not classify as stale")
+	}
+	if isStaleSessionRPCError(&acp.RequestError{Code: -32603, Message: "RESOURCE_EXHAUSTED: session rate limit"}, "m1") {
+		t.Fatal("rate limit refusal must not classify as stale")
+	}
+	if isStaleSessionRPCError(&acp.RequestError{Code: -32603, Message: "Internal error"}, "m1") {
+		t.Fatal("generic internal error must not classify as stale")
+	}
+
+	// End-to-end: Turn 2 reuses Turn 1's session, fakeACP returns "session not found", and NeoSwitch transparently retries in a fresh session.
+	a := newFakeACP(t, "stale-on-reuse")
+	r1 := from(toolsRequest("hello", "Read"), "main", "main")
+	h1, a1 := historyOf(t, a, r1)
+	r2 := from(continueWith(r1, a1, "second turn"), "main", "main")
+	h2, _ := historyOf(t, a, r2)
+	if h2.session == h1.session || h2.prompts != 1 {
+		t.Fatalf("expected transparent fresh session after stale rejection, got %+v after %+v", h2, h1)
+	}
+}

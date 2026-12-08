@@ -335,13 +335,59 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 	return parts, detail.exact, err
 }
 
-// answerParseDetail reports why parseAnswer marked a response inexact or accepted stray closing braces, for once-per-turn session-reuse diagnostics.
+// answerParseDetail reports why parseAnswer marked a response inexact or accepted stray closing braces / repaired array tails, for once-per-turn session-reuse diagnostics.
 type answerParseDetail struct {
 	exact         bool
 	inexactReason string
 	extraBraces   int
+	repairedTail  string
 	trailingBytes int
 	trailingKind  string
+}
+
+var (
+	// toolUsesArrayStart matches the start of an envelope whose tool_uses field is a JSON array.
+	toolUsesArrayStart = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_uses"\s*:\s*\[`)
+	// toolUsesMissingBraceTail matches a tool_uses array ending in `]}` where one closing brace may be missing before `]`.
+	toolUsesMissingBraceTail = regexp.MustCompile(`(\]\s*\})\s*$`)
+	// toolUsesMissingBracketTail matches a tool_uses array ending in `}}}` where the closing `]` may be missing before the final `}`.
+	toolUsesMissingBracketTail = regexp.MustCompile(`\}\s*\}\s*(\})\s*$`)
+)
+
+// repairToolUsesArrayTail fixes a single missing closing brace before `]}` (`}]}` -> `}}]}`) or a single missing `]` before the final `}` (`}}}` -> `}}]}`) on a `tool_uses:[...]` envelope. Callers must verify the repaired string decodes cleanly as one complete envelope with valid tool calls.
+func repairToolUsesArrayTail(s string) (fixed, kind string, ok bool) {
+	trimmed := strings.TrimSpace(s)
+	if !toolUsesArrayStart.MatchString(trimmed) {
+		return "", "", false
+	}
+	if loc := toolUsesMissingBraceTail.FindStringSubmatchIndex(trimmed); loc != nil {
+		return trimmed[:loc[2]] + "}" + trimmed[loc[2]:], "missing_brace", true
+	}
+	if loc := toolUsesMissingBracketTail.FindStringSubmatchIndex(trimmed); loc != nil {
+		return trimmed[:loc[2]] + "]" + trimmed[loc[2]:], "missing_bracket", true
+	}
+	return "", "", false
+}
+
+// validToolCallsEnvelope reports whether envelope holds at least one tool call whose name is non-empty and whose input is a JSON object (or omitted/null).
+func validToolCallsEnvelope(envelope acpEnvelope) bool {
+	calls, err := decodeEnvelopeToolCalls(envelope)
+	if err != nil || len(calls) == 0 {
+		return false
+	}
+	for _, tc := range calls {
+		if strings.TrimSpace(tc.Name) == "" {
+			return false
+		}
+		trimmed := strings.TrimSpace(string(tc.Input))
+		if trimmed != "" && trimmed != "null" {
+			var input map[string]any
+			if json.Unmarshal([]byte(trimmed), &input) != nil {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
@@ -350,11 +396,20 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 	}
 	clean := stripCodeFence(raw)
 	envelopes, complete, trailing, _ := decodeEnvelopes(clean)
+	repairedTail := ""
 	if len(envelopes) == 0 {
 		// Models write literal newlines or tabs inside JSON strings, and backslashes that are no JSON escape (a regular expression's \. or \|, a Windows path); accept those before giving up on the envelope.
 		repaired := repairJSONStrings(clean)
 		var err error
 		envelopes, complete, trailing, err = decodeEnvelopes(repaired)
+		if len(envelopes) == 0 && !errors.Is(err, io.ErrUnexpectedEOF) {
+			if fixed, kind, ok := repairToolUsesArrayTail(repaired); ok {
+				if fixedEnvelopes, fixedComplete, fixedTrailing, fixedErr := decodeEnvelopes(fixed); fixedErr == nil && fixedComplete && len(fixedEnvelopes) == 1 && validToolCallsEnvelope(fixedEnvelopes[0]) {
+					envelopes, complete, trailing, err = fixedEnvelopes, true, fixedTrailing, nil
+					repairedTail = kind
+				}
+			}
+		}
 		if len(envelopes) == 0 && (toolUseStart.MatchString(clean) || toolUseStart.MatchString(repaired)) {
 			return nil, answerParseDetail{}, &malformedToolUseError{cause: err, snippet: syntaxErrorSnippet(repaired, err)}
 		}
@@ -373,7 +428,7 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
 		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope"}, nil
 	}
-	detail := answerParseDetail{exact: complete && len(envelopes) == 1}
+	detail := answerParseDetail{exact: complete && len(envelopes) == 1, repairedTail: repairedTail}
 	if len(envelopes) > 1 {
 		detail.inexactReason = "multiple_envelopes"
 	} else if !complete {
@@ -887,6 +942,7 @@ type envelopeDecoder struct {
 	exact         bool
 	inexactReason string
 	extraBraces   int
+	repairedTail  string
 	trailingBytes int
 	trailingKind  string
 	toolNames     map[string]struct{}
@@ -1031,7 +1087,7 @@ func decodeJSONStringBody(body string) (string, error) {
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
 	parts, detail, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
 	d.answer, d.exact, d.inexactReason = parts, detail.exact, detail.inexactReason
-	d.extraBraces, d.trailingBytes, d.trailingKind = detail.extraBraces, detail.trailingBytes, detail.trailingKind
+	d.extraBraces, d.repairedTail, d.trailingBytes, d.trailingKind = detail.extraBraces, detail.repairedTail, detail.trailingBytes, detail.trailingKind
 	if err != nil || d.emitted.Len() == 0 {
 		return parts, err
 	}

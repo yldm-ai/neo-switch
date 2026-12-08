@@ -431,6 +431,12 @@ func runFakeACP(mode string) {
 				if strings.Contains(text, "Do not answer it yet") {
 					p.answer = `{"text":"ok"}`
 				}
+			case "stale-on-reuse":
+				if sessionPrompts[p.sid] >= 2 {
+					send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32602, "message": "session not found"}})
+					continue
+				}
+				p.answer = fmt.Sprintf(`{"text":"%s %d %d"}`, p.sid, sessionPrompts[p.sid], len(text))
 			case "exit":
 				os.Exit(1)
 			case "hang":

@@ -285,88 +285,133 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 	if err != nil {
 		return nil, err
 	}
+	c.touchMain(req.Origin.Session)
 	isBg := backgroundRequest(req)
-	x := &acpExchange{c: c, contents: req.Contents, model: a.modelFor(c, req)}
+	x := &acpExchange{
+		c:         c,
+		contents:  req.Contents,
+		model:     a.modelFor(c, req),
+		ccSession: req.Origin.Session,
+		auxiliary: req.Origin.Class == "auxiliary" && req.Origin.Agent == "",
+	}
 	x.role, x.owner = originRole(req.Origin)
 	keys := historyKeys(req.Contents)
 	pieces, continued := a.continuation(x, req, keys)
 	fresh := x.session == nil
-	if fresh {
-		kind := sessionModelMain
-		if isBg && x.model != a.model {
-			kind = sessionModelBackground
-		}
-		// Only NeoSwitch's own instructions go in the session system prompt; Claude Code's system instructions and tool definitions stay in the prompt (see acpAnswerInstructions).
-		if x.session, err = a.newSession(ctx, c, x.model, acpAnswerInstructions, kind); err != nil {
-			c.release()
-			return nil, err
-		}
-		x.model = x.session.model
-		pieces = a.freshPieces(x.session, req, c.imagePrompts)
-		if x.role == roleOther && len(req.Contents) > 0 {
-			x.branch = keys[len(req.Contents)-1]
-		}
-	}
-	instructions := acpAnswerInstructions
-	if x.session.systemPrompted {
-		instructions = ""
-	}
-	prompts := acpPrompts(pieces, instructions, continued)
-	if len(prompts) > 1 {
-		size := 0
-		for _, prompt := range prompts {
-			size += len(prompt.text)
-		}
-		args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind}
-		if fresh && x.reuseMiss != "" && x.reuseMiss != "first_turn" {
-			args = append(args, "reuse_miss", x.reuseMiss)
-		}
-		acpLogger.Warn("Antigravity conversation sent in several prompts, as it is too long for one", args...)
-	}
-	targetLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
-	if isBg {
-		// Fast background models like gemini-4-hydrogen offer xhigh; keep prompt suggestions and titles at low thinking.
-		targetLevel = acp.SessionConfigValueId("low")
-	}
-	effectiveTarget := targetLevel
-	if effectiveTarget != "" && !offersConfigValue(x.session.options, acpThoughtLevel, effectiveTarget) {
-		effectiveTarget = ""
-	}
-	finalLevel := effectiveTarget
-	if finalLevel == "" {
-		finalLevel = x.session.defaultLevel
-	}
-	canRestore := finalLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, finalLevel)
-	for i, prompt := range prompts {
-		var textSink, thoughtSink func(string)
-		if i == len(prompts)-1 {
-			textSink = onText
-			if req.IncludeThoughts {
-				thoughtSink = onThought
+	for attempt := 0; attempt < 2; attempt++ {
+		if fresh {
+			kind := sessionModelMain
+			if isBg && x.model != a.model {
+				kind = sessionModelBackground
+			}
+			// Only NeoSwitch's own instructions go in the session system prompt; Claude Code's system instructions and tool definitions stay in the prompt (see acpAnswerInstructions).
+			if x.session, err = a.newSession(ctx, c, x.model, acpAnswerInstructions, kind); err != nil {
+				c.release()
+				return nil, err
+			}
+			x.model = x.session.model
+			pieces = a.freshPieces(x.session, req, c.imagePrompts)
+			continued = ""
+			if x.role == roleOther && len(req.Contents) > 0 {
+				x.branch = keys[len(req.Contents)-1]
 			}
 		}
-		promptLevel := effectiveTarget
-		if i < len(prompts)-1 && canRestore {
-			// Intermediate replay prompts only ask agy to reply "ok"; run them at low thinking so multi-prompt replay does not burn minutes on high/xhigh.
-			promptLevel = acp.SessionConfigValueId("low")
-		} else if i == len(prompts)-1 && canRestore && (len(prompts) > 1 || (x.session.level != "" && x.session.level != finalLevel)) {
-			promptLevel = finalLevel
+		instructions := acpAnswerInstructions
+		if x.session.systemPrompted {
+			instructions = ""
 		}
-		if x.result, err = a.prompt(ctx, c, x.session, prompt, promptLevel, answerUpdates(textSink, thoughtSink)); err != nil {
-			c.closeSessions([]*acpSession{x.session})
-			c.release()
-			return nil, err
+		prompts := acpPrompts(pieces, instructions, continued)
+		if len(prompts) > 1 {
+			size := 0
+			for _, prompt := range prompts {
+				size += len(prompt.text)
+			}
+			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind}
+			if fresh && x.reuseMiss != "" && x.reuseMiss != "first_turn" {
+				args = append(args, "reuse_miss", x.reuseMiss)
+			}
+			acpLogger.Warn("Antigravity conversation sent in several prompts, as it is too long for one", args...)
 		}
-	}
-	// Learn only from a small new session of the main model read in one prompt without images: image tokens are not part of the text estimate, a continued session holds more than this request's text, the background model's overhead says nothing about the main thread's, and a large fresh prompt's character-count error would swamp the slim agent's small overhead.
-	if fresh && x.session.model == a.model && len(prompts) == 1 && len(prompts[0].images) == 0 && x.result.Usage != nil {
-		if est := promptTextTokens(req); est <= maxOverheadLearnTokens {
-			if overhead := promptTokens(x.result.Usage) - int64(est); overhead > 0 {
-				a.promptOverhead.Store(overhead)
+		targetLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
+		if isBg {
+			// Fast background models like gemini-4-hydrogen offer xhigh; keep prompt suggestions and titles at low thinking.
+			targetLevel = acp.SessionConfigValueId("low")
+		}
+		effectiveTarget := targetLevel
+		if effectiveTarget != "" && !offersConfigValue(x.session.options, acpThoughtLevel, effectiveTarget) {
+			effectiveTarget = ""
+		}
+		finalLevel := effectiveTarget
+		if finalLevel == "" {
+			finalLevel = x.session.defaultLevel
+		}
+		canRestore := finalLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, finalLevel)
+		var emitted atomic.Bool
+		var staleErr *staleACPSessionError
+		retriedStale := false
+		for i, prompt := range prompts {
+			var textSink, thoughtSink func(string)
+			if i == len(prompts)-1 {
+				if onText != nil {
+					textSink = func(s string) {
+						if s != "" {
+							emitted.Store(true)
+						}
+						onText(s)
+					}
+				}
+				if req.IncludeThoughts && onThought != nil {
+					thoughtSink = func(s string) {
+						if s != "" {
+							emitted.Store(true)
+						}
+						onThought(s)
+					}
+				}
+			}
+			promptLevel := effectiveTarget
+			if i < len(prompts)-1 && canRestore {
+				// Intermediate replay prompts only ask agy to reply "ok"; run them at low thinking so multi-prompt replay does not burn minutes on high/xhigh.
+				promptLevel = acp.SessionConfigValueId("low")
+			} else if i == len(prompts)-1 && canRestore && (len(prompts) > 1 || (x.session.level != "" && x.session.level != finalLevel)) {
+				promptLevel = finalLevel
+			}
+			if x.result, err = a.prompt(ctx, c, x.session, prompt, promptLevel, answerUpdates(textSink, thoughtSink)); err != nil {
+				if !fresh && attempt == 0 && i == 0 && !emitted.Load() && errors.As(err, &staleErr) {
+					acpLogger.Warn("Antigravity reused session was rejected as stale; starting a fresh session", "class", req.Origin.Class, "kind", req.Origin.Kind)
+					stale := x.session
+					go c.closeSessions([]*acpSession{stale})
+					x.session = nil
+					x.model = a.modelFor(c, req)
+					x.branch = ""
+					x.reuseMiss = "stale_session"
+					fresh = true
+					retriedStale = true
+					break
+				}
+				if errors.As(err, &staleErr) {
+					err = staleErr.wrapped
+				}
+				c.closeSessions([]*acpSession{x.session})
+				c.release()
+				return nil, err
 			}
 		}
+		if retriedStale {
+			continue
+		}
+		// Learn only from a small new session of the main model read in one prompt without images: image tokens are not part of the text estimate, a continued session holds more than this request's text, the background model's overhead says nothing about the main thread's, and a large fresh prompt's character-count error would swamp the slim agent's small overhead.
+		if fresh && x.session.model == a.model && len(prompts) == 1 && len(prompts[0].images) == 0 && x.result.Usage != nil {
+			if est := promptTextTokens(req); est <= maxOverheadLearnTokens {
+				if overhead := promptTokens(x.result.Usage) - int64(est); overhead > 0 {
+					a.promptOverhead.Store(overhead)
+				}
+			}
+		}
+		return x, nil
 	}
-	return x, nil
+	c.release()
+	return nil, errors.New("Antigravity ACP session retry exhausted")
 }
 
 // acpToolUseRepair asks a session whose answer was a malformed tool call to write it again; %s is what was wrong.
@@ -383,7 +428,11 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		return false, nil
 	} else if len(rawAnswer) >= quoteRepairMinBytes {
 		// A large call these rules cannot settle goes to the model repairs below; how often this happens decides whether a raw-block format for long values is worth adding.
-		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", "bytes", len(rawAnswer), "reason", reason)
+		args := []any{"bytes", len(rawAnswer), "reason", reason}
+		if reason == "envelope tail mismatch" {
+			args = append(args, "tail_shape", schemaTailShape(rawAnswer))
+		}
+		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", args...)
 	}
 	if canSurgicalQuoteRepair(rawAnswer, malformed) {
 		started := time.Now()
@@ -598,7 +647,7 @@ func (a *AntigravityACP) prompt(ctx context.Context, c *acpConn, s *acpSession, 
 		if _, err := c.conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{ValueId: &acp.SetSessionConfigOptionValueId{
 			SessionId: s.id, ConfigId: acpThoughtLevel, Value: level,
 		}}); err != nil {
-			return acp.PromptResponse{}, a.requestErrorFor(ctx, c, s.model, "select Antigravity thought level "+string(level), err)
+			return acp.PromptResponse{}, a.promptRPCError(ctx, c, s.model, "select Antigravity thought level "+string(level), err)
 		}
 		s.level = level
 	}
@@ -627,7 +676,7 @@ func (a *AntigravityACP) prompt(ctx context.Context, c *acpConn, s *acpSession, 
 			_ = c.conn.Cancel(cancelCtx, acp.CancelNotification{SessionId: s.id})
 			cancel()
 		}
-		return acp.PromptResponse{}, a.requestErrorFor(ctx, c, s.model, "Antigravity ACP prompt", err)
+		return acp.PromptResponse{}, a.promptRPCError(ctx, c, s.model, "Antigravity ACP prompt", err)
 	}
 	if result.StopReason == acp.StopReasonCancelled {
 		return acp.PromptResponse{}, errors.New("Antigravity ACP cancelled the prompt")
@@ -677,6 +726,46 @@ func (w *errorLineWatch) text() string {
 // Other failures reach Claude Code as plain sentences: the JSON-RPC error agy sent goes to the daemon log only. An agy that exited or asks for authentication cannot answer any request, so it is reported as unavailable, which Claude Code does not retry.
 func (a *AntigravityACP) requestError(ctx context.Context, c *acpConn, action string, err error) error {
 	return a.requestErrorFor(ctx, c, a.model, action, err)
+}
+
+// staleACPSessionError marks an RPC error indicating agy rejected a reused session ID (e.g. expired or unknown), carrying the translated error to return if no retry is permitted.
+type staleACPSessionError struct {
+	wrapped error
+}
+
+func (e *staleACPSessionError) Error() string { return e.wrapped.Error() }
+func (e *staleACPSessionError) Unwrap() error { return e.wrapped }
+
+var staleSessionPattern = regexp.MustCompile(`(?i)(?:session[^\n]{0,40}(?:not found|unknown|expired|closed|does not exist|invalid)|(?:not found|unknown|expired|closed|does not exist|invalid)[^\n]{0,40}session)`)
+
+func isStaleSessionRPCError(err error, model string) bool {
+	var rpcErr *acp.RequestError
+	if !errors.As(err, &rpcErr) || rpcErr.Code == acpAuthRequired {
+		return false
+	}
+	if agyRefusal(rpcErr, model) != nil {
+		return false
+	}
+	for _, reason := range append([]string{rpcErr.Message}, jsonStrings(rpcErr.Data)...) {
+		if staleSessionPattern.MatchString(reason) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *AntigravityACP) promptRPCError(ctx context.Context, c *acpConn, model, action string, err error) error {
+	translated := a.requestErrorFor(ctx, c, model, action, err)
+	if ctx.Err() == nil {
+		select {
+		case <-c.conn.Done():
+		default:
+			if isStaleSessionRPCError(err, model) {
+				return &staleACPSessionError{wrapped: translated}
+			}
+		}
+	}
+	return translated
 }
 
 // requestErrorFor is requestError for a request answered by model, which a used-up quota names.
