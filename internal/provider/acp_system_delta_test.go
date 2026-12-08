@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestContinuationSendsOnlyAppendedSystemDelta(t *testing.T) {
 			Contents: contents,
 		}
 		x := &acpExchange{c: conn, model: DefaultModel}
-		pieces, _ := a.continuation(x, req, historyKeys(contents))
+		pieces, _ := a.continuation(context.Background(), x, req, historyKeys(contents), false)
 		if x.session == nil {
 			t.Fatalf("expected session continuation, got nil")
 		}

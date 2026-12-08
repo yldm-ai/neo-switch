@@ -301,7 +301,8 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 		if req.IncludeThoughts {
 			onThought = func(text string) { queue.push(acpChunk{thought: true, text: text}) }
 		}
-		x, err := a.run(ctx, req, pushText, onThought)
+		pushReset := func() { queue.push(acpChunk{reset: true}) }
+		x, err := a.run(ctx, req, pushText, onThought, pushReset)
 		done <- outcome{x: x, err: err}
 	}()
 	names := answerToolNames(req)
@@ -310,6 +311,10 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 	repaired := false
 	relay := func() {
 		for _, chunk := range queue.drain() {
+			if chunk.reset {
+				decoder = envelopeDecoder{toolNames: names}
+				continue
+			}
 			if chunk.thought {
 				if chunk.text != "" {
 					t.add(turnEvent{thought: true, text: chunk.text})

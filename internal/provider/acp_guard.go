@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +24,7 @@ import (
 // Tool guard.
 //
 // agy is a full coding agent. Its model is told to leave its own tools alone, and NeoSwitch refuses every permission request agy sends, but many of agy's tools never ask: verified, invoke_subagent and swarm start agents that read files on this computer, and schedule starts background tasks. Tools must run only in Claude Code, under its permission rules, so agy runs in a folder of NeoSwitch's own (never the user's project, whose .agents rules, skills, MCP servers and hooks would load into agy) holding an agy PreToolUse hook that refuses every tool except search_web, the Google search NeoSwitch uses for Claude Code's WebSearch:
-//   - agy runs the hook before each tool, its subagents' included; a hook that fails, prints something else or times out blocks the tool, and a deny wins over an allow from the user's own hooks (all verified with agy).
+//   - agy runs the hook before each tool, its subagents' included; the hook exits 0 with {"decision":"deny"} for every tool except search_web, and a deny wins over an allow from the user's own hooks (since agy 1.5.25 workspace PreToolUse hooks fail open on execution errors/timeouts, so explicit deny plus checkGuard verification below both remain active).
 //   - The hook is a copy of this executable named by its content, so a plugin update that deletes the old binary does not break a running daemon's hook, and it is called by a path relative to the hook folder, which needs no quoting on any system.
 //   - The hook records each decision per session, and NeoSwitch counts them against the tool calls agy reports. A tool call without a decision means agy no longer runs the hook, for example after an update changed how it finds hooks; the Antigravity route then stops for good (see checkGuard).
 
@@ -138,8 +139,8 @@ func installToolGuard(workspace string) error {
 		return err
 	}
 	pruneOlder(records, guardRecordAge, "")
-	// A month, not a week: after an update the previous daemon's agy may still finish a reply with its hook while this one starts (handover.go), and a daemon can run for weeks.
-	pruneOlder(filepath.Join(agents, "bin"), 30*24*time.Hour, name)
+	// Keep the current hook binary, any binary modified within 15 minutes (longer than handover's 10-minute drain), and at most 2 older extras within 30 days so repeated upgrades do not accumulate gigabytes of copies.
+	pruneHookBinaries(filepath.Join(agents, "bin"), name, 2, 15*time.Minute, 30*24*time.Hour)
 	return nil
 }
 
@@ -200,6 +201,50 @@ func pruneOlder(dir string, age time.Duration, keep string) {
 		if info, err := entry.Info(); err == nil && !info.IsDir() && time.Since(info.ModTime()) > age {
 			_ = os.Remove(filepath.Join(dir, entry.Name()))
 		}
+	}
+}
+
+// pruneHookBinaries keeps keep, every regular file modified within minAge (covering active handover drains), and at most maxExtra newest older files not older than maxAge, removing the rest.
+func pruneHookBinaries(dir, keep string, maxExtra int, minAge, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type candidate struct {
+		name    string
+		modTime time.Time
+	}
+	var older []candidate
+	now := time.Now()
+	for _, entry := range entries {
+		if entry.Name() == keep {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.IsDir() {
+			continue
+		}
+		age := now.Sub(info.ModTime())
+		if age > maxAge {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+			continue
+		}
+		if age <= minAge {
+			continue
+		}
+		older = append(older, candidate{name: entry.Name(), modTime: info.ModTime()})
+	}
+	slices.SortFunc(older, func(a, b candidate) int {
+		if b.modTime.After(a.modTime) {
+			return 1
+		}
+		if a.modTime.After(b.modTime) {
+			return -1
+		}
+		return strings.Compare(b.name, a.name)
+	})
+	for i := max(0, maxExtra); i < len(older); i++ {
+		_ = os.Remove(filepath.Join(dir, older[i].name))
 	}
 }
 

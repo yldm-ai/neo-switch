@@ -245,3 +245,46 @@ func TestAntigravityRunsOutsideTheProject(t *testing.T) {
 		t.Fatalf("override agent %q, want custom-agent", custom.agent)
 	}
 }
+
+func TestPruneHookBinariesKeepsCurrentRecentAndNewestExtras(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	mk := func(name string, age time.Duration) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("neoswitch-hook-current", 48*time.Hour)
+	mk("neoswitch-hook-recent", 5*time.Minute)
+	mk("neoswitch-hook-old1", 1*time.Hour)
+	mk("neoswitch-hook-old2", 2*time.Hour)
+	mk("neoswitch-hook-old3", 3*time.Hour)
+	mk("neoswitch-hook-old4", 4*time.Hour)
+	mk("neoswitch-hook-expired", 31*24*time.Hour)
+
+	pruneHookBinaries(dir, "neoswitch-hook-current", 2, 15*time.Minute, 30*24*time.Hour)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, e := range entries {
+		got[e.Name()] = true
+	}
+	for _, want := range []string{"neoswitch-hook-current", "neoswitch-hook-recent", "neoswitch-hook-old1", "neoswitch-hook-old2"} {
+		if !got[want] {
+			t.Fatalf("expected %s to be kept; remaining=%v", want, got)
+		}
+	}
+	for _, gone := range []string{"neoswitch-hook-old3", "neoswitch-hook-old4", "neoswitch-hook-expired"} {
+		if got[gone] {
+			t.Fatalf("expected %s to be pruned; remaining=%v", gone, got)
+		}
+	}
+}
