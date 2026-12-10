@@ -101,8 +101,19 @@ type toolCall struct {
 	order int
 }
 
+// Options tunes request translation for Anthropic beta features negotiated via request headers.
+type Options struct {
+	// MidConversationToolChanges enables mid-conversation-tool-changes semantics: top-level tools marked defer_loading:true stay in the catalog until activated by a role:"system" tool_addition (or tool_result tool_reference) block.
+	MidConversationToolChanges bool
+}
+
 // ToGemini translates an Anthropic Messages request. It does not require max_tokens so that /v1/messages/count_tokens can reuse it; the /v1/messages handler enforces that field itself.
 func ToGemini(in anthropic.MessagesRequest) (Request, error) {
+	return ToGeminiWithOptions(in, Options{})
+}
+
+// ToGeminiWithOptions translates an Anthropic Messages request with optional beta header hints.
+func ToGeminiWithOptions(in anthropic.MessagesRequest, opts Options) (Request, error) {
 	if len(in.Messages) == 0 {
 		return Request{}, fmt.Errorf("messages must not be empty")
 	}
@@ -124,8 +135,11 @@ func ToGemini(in anthropic.MessagesRequest) (Request, error) {
 	config.SystemInstruction = system
 
 	search := soleWebSearch(in.Tools)
+	mctcActive := opts.MidConversationToolChanges || hasMidConversationToolBlocks(in.Messages)
+	var ts *toolSet
 	if search == nil {
-		if config.Tools, err = tools(in.Tools); err != nil {
+		ts = newToolSet()
+		if err := ts.seed(in.Tools, mctcActive); err != nil {
 			return Request{}, err
 		}
 		if config.ToolConfig, err = toolConfig(in.ToolChoice); err != nil {
@@ -137,8 +151,8 @@ func ToGemini(in anthropic.MessagesRequest) (Request, error) {
 	var contents []*genai.Content
 	for i, message := range in.Messages {
 		if message.Role == "system" {
-			// Claude Code inserts mid-conversation system messages (for example its environment block). Gemini's only system channel is systemInstruction, so their text is appended there in order.
-			parts, err := systemParts(message.Content)
+			// Claude Code inserts mid-conversation system messages (environment blocks, reminders, and mid-conversation tool_addition / tool_removal changes). Text parts append to systemInstruction in order; tool changes mutate the active tool set.
+			parts, err := midSystemParts(message.Content, ts, search != nil)
 			if err != nil {
 				return Request{}, fmt.Errorf("messages[%d]: %w", i, err)
 			}
@@ -160,7 +174,7 @@ func ToGemini(in anthropic.MessagesRequest) (Request, error) {
 		content := &genai.Content{Role: geminiRole(message.Role)}
 		var results []toolResultSlot
 		for j, block := range blocks {
-			parts, err := blockToParts(block, message.Role, calls)
+			parts, err := blockToParts(block, message.Role, calls, ts, mctcActive)
 			if err != nil {
 				return Request{}, fmt.Errorf("messages[%d].content[%d]: %w", i, j, err)
 			}
@@ -180,6 +194,10 @@ func ToGemini(in anthropic.MessagesRequest) (Request, error) {
 	}
 	if len(contents) == 0 {
 		return Request{}, fmt.Errorf("messages contain no content Gemini can accept")
+	}
+	if search == nil && ts != nil {
+		config.Tools = ts.build()
+		reconcileToolConfig(config, ts)
 	}
 	out := Request{Contents: contents, Config: config, WebSearch: search}
 	if in.OutputConfig != nil {
@@ -224,6 +242,87 @@ func systemParts(raw json.RawMessage) ([]*genai.Part, error) {
 	return parts, nil
 }
 
+// hasMidConversationToolBlocks reports whether any mid-conversation role:"system" message carries tool_addition or tool_removal blocks.
+func hasMidConversationToolBlocks(messages []anthropic.Message) bool {
+	for _, m := range messages {
+		if m.Role != "system" {
+			continue
+		}
+		blocks, err := decodeBlocks(m.Content)
+		if err != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.Type == "tool_addition" || b.Type == "tool_removal" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// midSystemParts decodes a mid-conversation role:"system" message: text blocks append to systemInstruction while tool_addition and tool_removal blocks mutate ts.
+func midSystemParts(raw json.RawMessage, ts *toolSet, isWebSearch bool) ([]*genai.Part, error) {
+	blocks, err := decodeBlocks(raw)
+	if err != nil {
+		return nil, err
+	}
+	var parts []*genai.Part
+	for i, b := range blocks {
+		switch b.Type {
+		case "text":
+			if b.Text != "" {
+				parts = append(parts, &genai.Part{Text: b.Text})
+			}
+		case "tool_addition":
+			if isWebSearch {
+				return nil, fmt.Errorf("system content[%d]: cannot add tools to a web search request", i)
+			}
+			if b.Tool == nil {
+				return nil, fmt.Errorf("system content[%d]: tool_addition is missing tool", i)
+			}
+			switch b.Tool.Type {
+			case "tool_reference":
+				if err := ts.addReference(firstNonEmpty(b.Tool.Name, b.Tool.ToolName)); err != nil {
+					return nil, fmt.Errorf("system content[%d]: %w", i, err)
+				}
+			case "tool_definition":
+				if err := ts.addDefinition(b.Tool.Definition); err != nil {
+					return nil, fmt.Errorf("system content[%d]: %w", i, err)
+				}
+			default:
+				return nil, fmt.Errorf("system content[%d]: tool_addition tool type %q is not supported", i, b.Tool.Type)
+			}
+		case "tool_removal":
+			if b.Tool == nil {
+				return nil, fmt.Errorf("system content[%d]: tool_removal is missing tool", i)
+			}
+			if b.Tool.Type != "tool_reference" {
+				return nil, fmt.Errorf("system content[%d]: tool_removal tool type %q is not supported", i, b.Tool.Type)
+			}
+			name := firstNonEmpty(b.Tool.Name, b.Tool.ToolName)
+			if strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("system content[%d]: tool_removal requires tool name", i)
+			}
+			if !isWebSearch && ts != nil {
+				ts.remove(name)
+			}
+		default:
+			return nil, fmt.Errorf("system content[%d]: block type %q is not supported", i, b.Type)
+		}
+	}
+	return parts, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // soleWebSearch returns the web search configuration of a request whose only tool is Anthropic's web search server tool, and nil otherwise. A web search offered next to other tools stays unsupported: the model would have to choose between them, and only Anthropic's API runs that tool inside a turn.
 func soleWebSearch(in []anthropic.Tool) *WebSearch {
 	if len(in) != 1 || !strings.HasPrefix(in[0].Type, "web_search_") {
@@ -232,38 +331,186 @@ func soleWebSearch(in []anthropic.Tool) *WebSearch {
 	return &WebSearch{AllowedDomains: in[0].AllowedDomains, BlockedDomains: in[0].BlockedDomains, MaxUses: in[0].MaxUses}
 }
 
-func tools(in []anthropic.Tool) ([]*genai.Tool, error) {
-	if len(in) == 0 {
-		return nil, nil
+// toolSet resolves the effective ordered set of Gemini function declarations across top-level tools and mid-conversation tool_addition / tool_removal blocks.
+type toolSet struct {
+	order   []string
+	active  map[string]*genai.FunctionDeclaration
+	catalog map[string]anthropic.Tool
+	skipped map[string]struct{}
+}
+
+func newToolSet() *toolSet {
+	return &toolSet{
+		active:  map[string]*genai.FunctionDeclaration{},
+		catalog: map[string]anthropic.Tool{},
+		skipped: map[string]struct{}{},
 	}
-	declarations := make([]*genai.FunctionDeclaration, 0, len(in))
+}
+
+func (ts *toolSet) seed(in []anthropic.Tool, mctcActive bool) error {
 	for i, tool := range in {
 		if strings.HasPrefix(tool.Type, "advisor_") {
 			// The advisor tool only offers the model an optional second opinion from another Claude model. Leaving it out keeps every request answerable; the routed model simply never consults an advisor.
+			if name := strings.TrimSpace(tool.Name); name != "" {
+				ts.skipped[name] = struct{}{}
+			}
 			continue
 		}
-		if tool.Type != "" && tool.Type != "custom" {
-			return nil, fmt.Errorf("tools[%d]: %w", i, unsupportedServerTool(tool.Type))
-		}
-		if strings.TrimSpace(tool.Name) == "" {
-			return nil, fmt.Errorf("tools[%d]: name must not be empty", i)
-		}
-		declaration := &genai.FunctionDeclaration{Name: tool.Name, Description: tool.Description}
-		if len(bytes.TrimSpace(tool.InputSchema)) > 0 {
-			var schema any
-			if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
-				return nil, fmt.Errorf("tools[%d] %q input_schema: %w", i, tool.Name, err)
+		if mctcActive && tool.DeferLoading {
+			if strings.TrimSpace(tool.Name) == "" {
+				return fmt.Errorf("tools[%d]: name must not be empty", i)
 			}
-			// parametersJsonSchema takes JSON Schema as-is. The older `parameters` field only accepts an OpenAPI subset and rejects keywords Claude Code and MCP schemas routinely carry ($schema, additionalProperties, propertyNames, ...).
-			declaration.ParametersJsonSchema = schema
+			ts.catalog[tool.Name] = tool
+			continue
 		}
-		declarations = append(declarations, declaration)
+		decl, err := toolToDeclaration(tool, fmt.Sprintf("tools[%d]", i))
+		if err != nil {
+			return err
+		}
+		ts.catalog[tool.Name] = tool
+		ts.upsert(decl)
+	}
+	return nil
+}
+
+func (ts *toolSet) upsert(decl *genai.FunctionDeclaration) {
+	if _, exists := ts.active[decl.Name]; !exists {
+		ts.order = append(ts.order, decl.Name)
+	}
+	ts.active[decl.Name] = decl
+}
+
+func (ts *toolSet) addReference(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("tool_addition tool_reference requires name")
+	}
+	if _, skip := ts.skipped[name]; skip {
+		return nil
+	}
+	if _, exists := ts.active[name]; exists {
+		return nil
+	}
+	tool, ok := ts.catalog[name]
+	if !ok {
+		return fmt.Errorf("tool_addition references unknown tool %q", name)
+	}
+	decl, err := toolToDeclaration(tool, fmt.Sprintf("tool_addition %q", name))
+	if err != nil {
+		return err
+	}
+	ts.upsert(decl)
+	return nil
+}
+
+func (ts *toolSet) addDefinition(def *anthropic.Tool) error {
+	if def == nil {
+		return fmt.Errorf("tool_addition tool_definition requires definition")
+	}
+	if strings.HasPrefix(def.Type, "advisor_") {
+		if name := strings.TrimSpace(def.Name); name != "" {
+			ts.skipped[name] = struct{}{}
+		}
+		return nil
+	}
+	decl, err := toolToDeclaration(*def, "tool_addition")
+	if err != nil {
+		return err
+	}
+	ts.catalog[def.Name] = *def
+	ts.upsert(decl)
+	return nil
+}
+
+func (ts *toolSet) remove(name string) {
+	name = strings.TrimSpace(name)
+	if _, exists := ts.active[name]; !exists {
+		return
+	}
+	delete(ts.active, name)
+	ts.order = slices.DeleteFunc(ts.order, func(n string) bool { return n == name })
+}
+
+func (ts *toolSet) activateFromToolResult(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	if _, skip := ts.skipped[name]; skip {
+		return nil
+	}
+	if _, exists := ts.active[name]; exists {
+		return nil
+	}
+	tool, ok := ts.catalog[name]
+	if !ok {
+		return nil
+	}
+	decl, err := toolToDeclaration(tool, fmt.Sprintf("tool_reference %q", name))
+	if err != nil {
+		return err
+	}
+	ts.upsert(decl)
+	return nil
+}
+
+func (ts *toolSet) build() []*genai.Tool {
+	declarations := make([]*genai.FunctionDeclaration, 0, len(ts.order))
+	for _, name := range ts.order {
+		if decl, ok := ts.active[name]; ok {
+			declarations = append(declarations, decl)
+		}
 	}
 	if len(declarations) == 0 {
-		return nil, nil
+		return nil
 	}
 	// All functions go in one Tool: the Gemini API documents function declarations as a list inside a single tool entry.
-	return []*genai.Tool{{FunctionDeclarations: declarations}}, nil
+	return []*genai.Tool{{FunctionDeclarations: declarations}}
+}
+
+func toolToDeclaration(tool anthropic.Tool, label string) (*genai.FunctionDeclaration, error) {
+	if tool.Type != "" && tool.Type != "custom" {
+		return nil, fmt.Errorf("%s: %w", label, unsupportedServerTool(tool.Type))
+	}
+	if strings.TrimSpace(tool.Name) == "" {
+		return nil, fmt.Errorf("%s: name must not be empty", label)
+	}
+	declaration := &genai.FunctionDeclaration{Name: tool.Name, Description: tool.Description}
+	if len(bytes.TrimSpace(tool.InputSchema)) > 0 {
+		var schema any
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			return nil, fmt.Errorf("%s %q input_schema: %w", label, tool.Name, err)
+		}
+		// parametersJsonSchema takes JSON Schema as-is. The older `parameters` field only accepts an OpenAPI subset and rejects keywords Claude Code and MCP schemas routinely carry ($schema, additionalProperties, propertyNames, ...).
+		declaration.ParametersJsonSchema = schema
+	}
+	return declaration, nil
+}
+
+// reconcileToolConfig drops toolConfig when mid-conversation tool_removal leaves no active tools or removes every tool allowed by tool_choice, preventing upstream HTTP 400s.
+func reconcileToolConfig(config *genai.GenerateContentConfig, ts *toolSet) {
+	if config.ToolConfig == nil {
+		return
+	}
+	if len(config.Tools) == 0 {
+		config.ToolConfig = nil
+		return
+	}
+	fc := config.ToolConfig.FunctionCallingConfig
+	if fc == nil || len(fc.AllowedFunctionNames) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(fc.AllowedFunctionNames))
+	for _, name := range fc.AllowedFunctionNames {
+		if _, ok := ts.active[name]; ok {
+			kept = append(kept, name)
+		}
+	}
+	if len(kept) == 0 {
+		config.ToolConfig = nil
+		return
+	}
+	fc.AllowedFunctionNames = kept
 }
 
 func toolConfig(choice *anthropic.ToolChoice) (*genai.ToolConfig, error) {
@@ -312,7 +559,7 @@ func orderToolResults(parts []*genai.Part, slots []toolResultSlot) {
 	}
 }
 
-func blockToParts(block anthropic.ContentBlock, role string, calls map[string]toolCall) ([]*genai.Part, error) {
+func blockToParts(block anthropic.ContentBlock, role string, calls map[string]toolCall, ts *toolSet, mctcActive bool) ([]*genai.Part, error) {
 	switch block.Type {
 	case "text":
 		if block.Text == "" {
@@ -364,7 +611,7 @@ func blockToParts(block anthropic.ContentBlock, role string, calls map[string]to
 		if !ok {
 			return nil, fmt.Errorf("tool_result references unknown tool_use_id %q", block.ToolUseID)
 		}
-		text, media, err := toolResultContent(block.Content)
+		text, media, err := toolResultContent(block.Content, ts, mctcActive)
 		if err != nil {
 			return nil, fmt.Errorf("tool_result %q: %w", block.ToolUseID, err)
 		}
@@ -426,7 +673,7 @@ func unsupportedServerTool(typ string) error {
 }
 
 // toolResultContent splits Anthropic tool_result content into the text Gemini receives in functionResponse.response and the images it receives as multimodal functionResponse parts.
-func toolResultContent(raw json.RawMessage) (string, []*genai.FunctionResponsePart, error) {
+func toolResultContent(raw json.RawMessage, ts *toolSet, mctcActive bool) (string, []*genai.FunctionResponsePart, error) {
 	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return "", nil, nil
 	}
@@ -440,6 +687,12 @@ func toolResultContent(raw json.RawMessage) (string, []*genai.FunctionResponsePa
 		switch block.Type {
 		case "text":
 			texts = append(texts, block.Text)
+		case "tool_reference":
+			if mctcActive && ts != nil {
+				if err := ts.activateFromToolResult(firstNonEmpty(block.ToolName, block.Name)); err != nil {
+					return "", nil, fmt.Errorf("content[%d]: %w", i, err)
+				}
+			}
 		case "image", "document":
 			part, err := mediaPart(block)
 			if err != nil {

@@ -446,3 +446,147 @@ func TestToGeminiMapsEffortToThinkingLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestToGeminiMidConversationToolChanges(t *testing.T) {
+	toolNames := func(got Request) []string {
+		if got.Config == nil || len(got.Config.Tools) == 0 {
+			return nil
+		}
+		var out []string
+		for _, tool := range got.Config.Tools {
+			for _, d := range tool.FunctionDeclarations {
+				out = append(out, d.Name)
+			}
+		}
+		return out
+	}
+
+	t.Run("mctc hides deferred tools until activated and supports reference, definition, upsert, removal, re-add, advisor, and tool_result reference", func(t *testing.T) {
+		req := mustDecode(t, `{
+			"tools":[
+				{"type":"advisor_20260301","name":"advisor","defer_loading":true},
+				{"name":"Read","description":"read file","input_schema":{"type":"object"}},
+				{"name":"DeferredToolPlaceholder","defer_loading":true,"input_schema":{"type":"object"}},
+				{"name":"mcp__docs__batch","description":"batch docs","defer_loading":true,"input_schema":{"type":"object"}},
+				{"name":"mcp__docs__guide","description":"guide docs","defer_loading":true,"input_schema":{"type":"object"}}
+			],
+			"messages":[
+				{"role":"user","content":"start"},
+				{"role":"system","content":[
+					{"type":"text","text":"tools ready"},
+					{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__docs__batch"}},
+					{"type":"tool_addition","tool":{"type":"tool_reference","name":"advisor"}},
+					{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Grep","description":"v1","input_schema":{"type":"object"}}}},
+					{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Grep","description":"v2","input_schema":{"type":"object"}}}},
+					{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"advisor_20260301","name":"advisor2"}}}
+				]},
+				{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Read","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":[{"type":"text","text":"ok"},{"type":"tool_reference","tool_name":"mcp__docs__guide"}]}]},
+				{"role":"system","content":[
+					{"type":"tool_removal","tool":{"type":"tool_reference","name":"Grep"}},
+					{"type":"tool_removal","tool":{"type":"tool_reference","name":"advisor"}},
+					{"type":"tool_removal","tool":{"type":"tool_reference","name":"never_existed"}}
+				]},
+				{"role":"system","content":[
+					{"type":"tool_addition","tool":{"type":"tool_reference","name":"Grep"}}
+				]}
+			]
+		}`)
+		got, err := ToGeminiWithOptions(req, Options{MidConversationToolChanges: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// DeferredToolPlaceholder stays hidden; Grep was updated in-place to v2, removed, and re-added via tool_reference; mcp__docs__guide activated from tool_result.
+		want := []string{"Read", "mcp__docs__batch", "mcp__docs__guide", "Grep"}
+		if !reflect.DeepEqual(toolNames(got), want) {
+			t.Fatalf("tools = %v, want %v", toolNames(got), want)
+		}
+		// Verify Grep retained its v2 description after remove + re-add.
+		last := got.Config.Tools[0].FunctionDeclarations[3]
+		if last.Name != "Grep" || last.Description != "v2" {
+			t.Fatalf("Grep = %+v, want description v2", last)
+		}
+		// Mid-conversation system messages do not enter Contents.
+		if len(got.Contents) != 3 {
+			t.Fatalf("contents len = %d, want 3", len(got.Contents))
+		}
+		if got.Config.SystemInstruction == nil || len(got.Config.SystemInstruction.Parts) != 1 || got.Config.SystemInstruction.Parts[0].Text != "tools ready" {
+			t.Fatalf("system = %+v", got.Config.SystemInstruction)
+		}
+	})
+
+	t.Run("without mctc beta or tool blocks, defer_loading tools remain active for backward compatibility", func(t *testing.T) {
+		req := mustDecode(t, `{
+			"tools":[
+				{"name":"Read","input_schema":{"type":"object"}},
+				{"name":"mcp__docs__batch","defer_loading":true,"input_schema":{"type":"object"}}
+			],
+			"messages":[{"role":"user","content":"hi"}]
+		}`)
+		got, err := ToGemini(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"Read", "mcp__docs__batch"}
+		if !reflect.DeepEqual(toolNames(got), want) {
+			t.Fatalf("tools = %v, want %v", toolNames(got), want)
+		}
+	})
+
+	t.Run("tool_removal emptying all tools collapses Config.Tools and ToolConfig to nil", func(t *testing.T) {
+		req := mustDecode(t, `{
+			"tools":[{"name":"Read","input_schema":{"type":"object"}}],
+			"tool_choice":{"type":"tool","name":"Read"},
+			"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Read"}}]}
+			]
+		}`)
+		got, err := ToGeminiWithOptions(req, Options{MidConversationToolChanges: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Config.Tools != nil || got.Config.ToolConfig != nil {
+			t.Fatalf("expected nil Tools and ToolConfig after removing last tool, got tools=%+v toolConfig=%+v", got.Config.Tools, got.Config.ToolConfig)
+		}
+	})
+
+	t.Run("removing only the tool named in tool_choice clears ToolConfig while keeping remaining tools", func(t *testing.T) {
+		req := mustDecode(t, `{
+			"tools":[{"name":"Read","input_schema":{"type":"object"}},{"name":"Bash","input_schema":{"type":"object"}}],
+			"tool_choice":{"type":"tool","name":"Read"},
+			"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"Read"}}]}
+			]
+		}`)
+		got, err := ToGeminiWithOptions(req, Options{MidConversationToolChanges: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(toolNames(got), []string{"Bash"}) || got.Config.ToolConfig != nil {
+			t.Fatalf("tools=%v toolConfig=%+v", toolNames(got), got.Config.ToolConfig)
+		}
+	})
+
+	t.Run("rejects malformed or invalid tool_addition and tool_removal blocks", func(t *testing.T) {
+		cases := map[string]string{
+			"top-level system tool_addition": `{"system":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"Read"}}],"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"a"}]}`,
+			"missing tool payload":           `{"messages":[{"role":"system","content":[{"type":"tool_addition"}]},{"role":"user","content":"a"}]}`,
+			"unknown reference":              `{"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"NoSuchTool"}}]},{"role":"user","content":"a"}]}`,
+			"nil definition":                 `{"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition"}}]},{"role":"user","content":"a"}]}`,
+			"unsupported addition type":      `{"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"other"}}]},{"role":"user","content":"a"}]}`,
+			"removal missing tool":           `{"messages":[{"role":"system","content":[{"type":"tool_removal"}]},{"role":"user","content":"a"}]}`,
+			"removal wrong tool type":        `{"messages":[{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_definition"}}]},{"role":"user","content":"a"}]}`,
+			"removal empty name":             `{"messages":[{"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":""}}]},{"role":"user","content":"a"}]}`,
+			"addition on web search":         `{"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Read","input_schema":{"type":"object"}}}}]},{"role":"user","content":"a"}]}`,
+		}
+		for name, body := range cases {
+			t.Run(name, func(t *testing.T) {
+				if _, err := ToGeminiWithOptions(mustDecode(t, body), Options{MidConversationToolChanges: true}); err == nil {
+					t.Fatal("expected an error")
+				}
+			})
+		}
+	})
+}

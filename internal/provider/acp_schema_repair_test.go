@@ -248,38 +248,38 @@ func TestParseAnswerDetailTrailingAfterEnvelope(t *testing.T) {
 func TestACPClaimMissReasons(t *testing.T) {
 	c := &acpConn{}
 	keys := []string{"k0", "k1", "k2"}
-	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "no_idle" {
+	if _, _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "no_idle" {
 		t.Fatalf("empty idle: miss=%q, want no_idle", miss)
 	}
 	now := time.Now()
 	c.idle = []*acpSession{
 		{key: "k1", owner: "ownerB", model: "m1", idleSince: now},
 	}
-	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "key_matches_other_owner" {
+	if _, _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "key_matches_other_owner" {
 		t.Fatalf("other owner: miss=%q, want key_matches_other_owner", miss)
 	}
 	c.idle = []*acpSession{
 		{key: "k9", owner: "ownerB", model: "m1", idleSince: now},
 	}
-	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "no_owner_session" {
+	if _, _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "no_owner_session" {
 		t.Fatalf("no owner session: miss=%q, want no_owner_session", miss)
 	}
 	c.idle = []*acpSession{
 		{key: "k9", owner: "ownerA", model: "m1", idleSince: now},
 	}
-	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "key_mismatch" {
+	if _, _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "key_mismatch" {
 		t.Fatalf("key mismatch: miss=%q, want key_mismatch", miss)
 	}
 	c.idle = []*acpSession{
 		{key: "k1", owner: "ownerA", model: "m2", idleSince: now},
 	}
-	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "model_mismatch" {
+	if _, _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "model_mismatch" {
 		t.Fatalf("model mismatch: miss=%q, want model_mismatch", miss)
 	}
 	c.idle = []*acpSession{
 		{key: "k1", owner: "ownerA", model: "m1", idleSince: now.Add(-acpIdleTimeout - time.Minute)},
 	}
-	if _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "expired" {
+	if _, _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "expired" {
 		t.Fatalf("expired: miss=%q, want expired", miss)
 	}
 }

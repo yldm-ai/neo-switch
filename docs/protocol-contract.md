@@ -22,7 +22,7 @@ genai resolves credentials from the standard environment: `GEMINI_API_KEY` (or `
 ## Request translation
 
 - `model` is accepted for Claude Code compatibility; the backend model is selected by `GEMINI_MODEL`.
-- `system` and mid-conversation `role: "system"` messages (Claude Code sends its environment block this way) become Gemini `systemInstruction` text, in order.
+- `system` and mid-conversation `role: "system"` messages (Claude Code sends its environment block and mid-conversation tool changes this way): `text` blocks become Gemini `systemInstruction` text in order; in mid-conversation `role: "system"` messages, `tool_addition` (`tool_reference` or inline `tool_definition`) and `tool_removal` (`tool_reference`) blocks mutate the active tool declarations in order. When `anthropic-beta` includes `mid-conversation-tool-changes-*` (or the messages carry `tool_addition`/`tool_removal`), top-level tools marked `defer_loading: true` remain in the catalog until activated by `tool_addition` (or `tool_reference` in a `tool_result`).
 - `user` / `assistant` messages become `user` / `model` contents. Messages that translate to no parts are dropped, because Gemini rejects empty contents.
 - Content blocks:
 
