@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NeoSwitch Demo</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #131722;
+    --bar: #161b27;
+    --line: #232937;
+    --text: #e6e9ef;
+    --body: #c9d1de;
+    --muted: #8b95a6;
+    --dim: #667085;
+    --accent: #7cf2c8;
+    --accent-2: #8ab4ff;
+    --warn: #f5c26b;
+    --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  #stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    background: var(--bg);
+    overflow: hidden;
+  }
+
+  /* Step header */
+  #step-header {
+    position: absolute;
+    left: 150px;
+    top: 76px;
+    display: flex;
+    align-items: baseline;
+    gap: 28px;
+    font-size: 76px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+  #step-num {
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+  #step-num:empty {
+    display: none;
+  }
+  #step-title {
+    color: var(--text);
+  }
+
+  /* Terminal card */
+  #terminal-wrap {
+    position: absolute;
+    left: 150px;
+    top: 142px;
+    width: 1620px;
+    height: 796px;
+    will-change: transform, opacity;
+  }
+  .term {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border: 1.5px solid var(--line);
+    border-radius: 20px;
+    box-shadow: 0 32px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.02) inset;
+    overflow: hidden;
+  }
+  .term-bar {
+    position: relative;
+    flex: none;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    padding: 0 22px;
+    background: var(--bar);
+    border-bottom: 1px solid var(--line);
+    font: 500 20px/1 var(--mono);
+    color: #7c8699;
+  }
+  .dots {
+    display: flex;
+    gap: 10px;
+  }
+  .dots i {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #2c3342;
+    display: block;
+  }
+  .term-title {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+  .term-body {
+    position: relative;
+    flex: 1;
+    padding: 38px 54px 28px;
+    font: 400 26px/1.52 var(--mono);
+    color: var(--body);
+    overflow: hidden;
+  }
+  .term-footer {
+    flex: none;
+    height: 58px;
+    padding: 0 54px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border-top: 1px solid rgba(35, 41, 55, 0.85);
+    background: rgba(11, 13, 18, 0.35);
+    font: 500 22px/1 var(--mono);
+    color: var(--accent);
+    opacity: 0;
+    will-change: opacity;
+  }
+  .status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 12px rgba(124, 242, 200, 0.6);
+    flex: none;
+  }
+
+  /* Terminal text styles */
+  .cmd-line {
+    display: flex;
+    align-items: baseline;
+    color: #f0f3f8;
+    font-weight: 500;
+    white-space: pre;
+  }
+  .cmd-line + .cmd-line {
+    margin-top: 22px;
+  }
+  .prompt {
+    color: var(--muted);
+    margin-right: 16px;
+    user-select: none;
+  }
+  .cursor {
+    display: inline-block;
+    width: 14px;
+    height: 28px;
+    background: var(--accent);
+    vertical-align: -5px;
+    margin-left: 4px;
+    border-radius: 2px;
+  }
+  .out-block {
+    margin-top: 22px;
+  }
+  .sub-out {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: 24px;
+    line-height: 1.5;
+  }
+  .warn-text {
+    color: var(--warn);
+    line-height: 1.56;
+  }
+  .hint-text {
+    margin-top: 24px;
+    color: var(--muted);
+    line-height: 1.52;
+  }
+  .ok-line {
+    color: var(--text);
+    line-height: 1.56;
+  }
+  .ok-prefix {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .session-note {
+    margin-top: 22px;
+    color: var(--body);
+    line-height: 1.58;
+  }
+  .accent {
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .muted {
+    color: var(--muted);
+  }
+  .code-inline {
+    color: #e6e9ef;
+    background: rgba(255, 255, 255, 0.06);
+    padding: 1px 8px;
+    border-radius: 5px;
+  }
+
+  /* Claude Code tool call + assistant response look */
+  .tool-block {
+    margin-top: 26px;
+  }
+  .tool-call {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    color: var(--text);
+    font-weight: 600;
+  }
+  .tool-dot {
+    color: var(--accent);
+  }
+  .tool-arg {
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .tool-result {
+    margin-top: 6px;
+    padding-left: 30px;
+    color: var(--dim);
+    font-size: 23px;
+  }
+  .reply-block {
+    margin-top: 24px;
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    color: var(--text);
+    line-height: 1.55;
+  }
+  .reply-dot {
+    color: var(--text);
+    flex: none;
+  }
+
+  /* Toggle spacing */
+  .toggle-second {
+    margin-top: 30px;
+  }
+  .toggle-out {
+    margin-top: 12px;
+    color: var(--body);
+    line-height: 1.54;
+  }
+
+  /* Quota bars */
+  .quota-group {
+    margin-top: 22px;
+    line-height: 1.46;
+  }
+  .quota-label {
+    color: var(--text);
+    font-weight: 500;
+  }
+  .quota-bar-line {
+    white-space: pre;
+  }
+  .bar-fill {
+    color: var(--accent);
+  }
+  .bar-empty {
+    color: #3a4356;
+  }
+  .quota-pct {
+    color: var(--text);
+  }
+  .quota-reset {
+    color: var(--muted);
+  }
+  .off-hint {
+    margin-top: 22px;
+    color: var(--muted);
+  }
+
+  /* Pane layering inside terminal body */
+  .pane {
+    position: absolute;
+    inset: 38px 54px 28px;
+    opacity: 0;
+    will-change: opacity, transform;
+  }
+
+  /* Outro card */
+  #outro {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding-left: 196px;
+    opacity: 0;
+    will-change: opacity, transform;
+  }
+  .outro-brand {
+    display: flex;
+    align-items: center;
+    gap: 38px;
+  }
+  .outro-logo {
+    width: 148px;
+    height: 148px;
+    border-radius: 36px;
+    background: #141824;
+    border: 1.5px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+  }
+  .outro-logo svg {
+    width: 100%;
+    height: 100%;
+  }
+  .outro-name {
+    font-size: 132px;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    color: var(--text);
+    line-height: 1;
+  }
+  .outro-tag {
+    margin-top: 38px;
+    font-size: 46px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .outro-cmd-box {
+    margin-top: 46px;
+    width: 1060px;
+    padding: 32px 42px;
+    background: var(--panel);
+    border: 1.5px solid var(--line);
+    border-radius: 18px;
+    font: 400 26px/1.75 var(--mono);
+    color: #e6e9ef;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    will-change: opacity, transform;
+  }
+  .outro-section-label {
+    font: 600 17px/1 var(--sans);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 10px;
+  }
+  .outro-divider {
+    height: 1px;
+    background: var(--line);
+    margin: 22px 0 20px;
+  }
+  .outro-cmd-box .p {
+    color: var(--muted);
+    margin-right: 16px;
+  }
+  .outro-daily {
+    display: flex;
+    align-items: center;
+    gap: 22px;
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .outro-daily .sep {
+    color: var(--dim);
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <!-- Step Header -->
+  <div id="step-header">
+    <span id="step-num">1</span>
+    <span id="step-title">Install</span>
+  </div>
+
+  <!-- Terminal Window -->
+  <div id="terminal-wrap">
+    <div class="term">
+      <div class="term-bar">
+        <div class="dots"><i></i><i></i><i></i></div>
+        <span class="term-title">~/my-app</span>
+      </div>
+      <div class="term-body">
+        <!-- Pane 0: Opening Hook (/neoswitch:on + real Claude Code turn answered by Gemini 4 Neon) -->
+        <div id="pane-hook" class="pane">
+          <div class="cmd-line"><span class="prompt">&gt;</span><span>/neoswitch:on</span></div>
+          <div class="sub-out">This session uses <span class="accent">Gemini</span> from your next message. Other sessions keep using Claude: windows open in this project and new ones pass their requests through NeoSwitch to Claude unchanged while this session is open. /neoswitch:off returns this session to Claude; when it closes, the project goes back to how it was.</div>
+          <div class="cmd-line" style="margin-top:30px"><span class="prompt">&gt;</span><span>Find the race condition in cache.go</span></div>
+          <div class="tool-block">
+            <div class="tool-call"><span class="tool-dot">●</span><span>Read<span class="tool-arg">(cache.go)</span></span></div>
+            <div class="tool-result">⎿  Read 84 lines</div>
+          </div>
+          <div class="reply-block">
+            <span class="reply-dot">●</span>
+            <div>Line 42 reads <span class="code-inline">entries[key]</span> without holding <span class="code-inline">mu.RLock()</span>.<br>Wrap the lookup in a read lock, or switch the map to <span class="code-inline">sync.Map</span>.</div>
+          </div>
+        </div>
+
+        <!-- Pane 1: Install -->
+        <div id="pane-install" class="pane">
+          <div class="cmd-line"><span class="prompt">&gt;</span><span id="install-cmd-1"></span><span id="install-cursor-1" class="cursor"></span></div>
+          <div id="install-line-2" class="cmd-line" style="opacity:0"><span class="prompt">&gt;</span><span id="install-cmd-2"></span><span id="install-cursor-2" class="cursor"></span></div>
+        </div>
+
+        <!-- Pane 2a: /neoswitch:login + Section 6 warning -->
+        <div id="pane-login-warn" class="pane">
+          <div class="cmd-line"><span class="prompt">&gt;</span><span id="login-cmd"></span><span id="login-cursor" class="cursor"></span></div>
+          <div id="login-warn-out" class="out-block">
+            <div class="warn-text">warning: the Google Antigravity Terms of Service (section 6) allow unmodified agy via ACP in a third-party UI or as a subagent, but forbid using the Antigravity harness as a raw model proxy for an external agent loop. Routing Claude Code through Antigravity OAuth falls under that rule and may suspend your Antigravity access (with an appeal path; your broader Google account is unaffected). Use a Gemini API key or Vertex AI to avoid that risk.</div>
+            <div id="login-browser-hint" class="hint-text">A Google sign-in page opens in a browser on this computer. Sign in there, and NeoSwitch finishes on its own.</div>
+          </div>
+        </div>
+
+        <!-- Pane 2b: /neoswitch:login completed (per-session routing) -->
+        <div id="pane-login-ok" class="pane">
+          <div class="ok-line"><span class="ok-prefix">ok:</span> signed in to Google through Antigravity (agy)</div>
+          <div class="ok-line"><span class="ok-prefix">ok:</span> NeoSwitch uses Antigravity OAuth for routed projects</div>
+          <div class="session-note">This session uses <span class="accent">Gemini</span> from your next message. Other sessions keep using Claude: windows open in this project and new ones pass their requests through NeoSwitch to Claude unchanged while this session is open. <span style="color:#e6e9ef">/neoswitch:off</span> returns this session to Claude; when it closes, the project goes back to how it was.</div>
+        </div>
+
+        <!-- Pane 3: Step 3 — Send your next message (real prompt + Claude Code tool + Gemini answer) -->
+        <div id="pane-chat" class="pane">
+          <div class="cmd-line"><span class="prompt">&gt;</span><span id="chat-cmd"></span><span id="chat-cursor" class="cursor"></span></div>
+          <div id="chat-tool" class="tool-block">
+            <div class="tool-call"><span class="tool-dot">●</span><span>Read<span class="tool-arg">(cache.go)</span></span></div>
+            <div class="tool-result">⎿  Read 84 lines</div>
+          </div>
+          <div id="chat-reply" class="reply-block">
+            <span class="reply-dot">●</span>
+            <div>Line 42 reads <span class="code-inline">entries[key]</span> without holding <span class="code-inline">mu.RLock()</span>.<br>Wrap the lookup in a read lock, or switch the map to <span class="code-inline">sync.Map</span>.</div>
+          </div>
+        </div>
+
+        <!-- Pane 4a: Switch anytime — /neoswitch:off then /neoswitch:on -->
+        <div id="pane-toggle" class="pane">
+          <div class="cmd-line"><span class="prompt">&gt;</span><span id="off-cmd"></span><span id="off-cursor" class="cursor"></span></div>
+          <div id="off-out" class="toggle-out">This session uses Claude from your next message, with your own Claude login.</div>
+          <div id="on-block" class="toggle-second">
+            <div class="cmd-line"><span class="prompt">&gt;</span><span id="on-cmd"></span><span id="on-cursor" class="cursor"></span></div>
+            <div id="on-out" class="toggle-out">This session uses <span class="accent">Gemini</span> from your next message. Other sessions keep using Claude: windows open in this project and new ones pass their requests through NeoSwitch to Claude unchanged while this session is open. <span style="color:#e6e9ef">/neoswitch:off</span> returns this session to Claude; when it closes, the project goes back to how it was.</div>
+          </div>
+        </div>
+
+        <!-- Pane 4b: /neoswitch:status with live quota bars -->
+        <div id="pane-status" class="pane">
+          <div class="cmd-line"><span class="prompt">&gt;</span><span id="status-cmd"></span><span id="status-cursor" class="cursor"></span></div>
+          <div id="status-out" class="out-block">
+            <div>This session uses <span class="accent">Gemini 4 Neon</span> through your Google account (Antigravity sign-in), and NeoSwitch is running.</div>
+            <div class="quota-group">
+              <div class="quota-label">Gemini Models — 5-hour limit</div>
+              <div class="quota-bar-line"><span class="bar-fill">█████</span><span class="bar-empty">░░░░░░░░░░░░░░░</span>  <span class="quota-pct">23% used</span></div>
+              <div class="quota-reset">Resets today at 7:04pm (UTC)</div>
+            </div>
+            <div class="quota-group">
+              <div class="quota-label">Gemini Models — Current week</div>
+              <div class="quota-bar-line"><span class="bar-fill">█</span><span class="bar-empty">░░░░░░░░░░░░░░░░░░░</span>  <span class="quota-pct">6% used</span></div>
+              <div class="quota-reset">Resets Dec 17 at 11am (UTC)</div>
+            </div>
+            <div class="off-hint">Run <span style="color:#c9d1de">/neoswitch:off</span> to continue on Claude in this session.</div>
+          </div>
+        </div>
+      </div>
+      <div id="term-footer" class="term-footer">
+        <span class="status-dot"></span>
+        <span>Gemini 4 Neon answers this session</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Outro Card -->
+  <div id="outro">
+    <div class="outro-brand">
+      <div class="outro-logo">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+          <path d="M9 22V10l14 12V10" stroke="#7cf2c8" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="outro-name">NeoSwitch</div>
+    </div>
+    <div class="outro-tag">Keep Claude Code. Switch your models.</div>
+    <div id="outro-cmd-box" class="outro-cmd-box">
+      <div class="outro-section-label">Setup once</div>
+      <div><span class="p">&gt;</span>/plugin marketplace add yldm-ai/neo-switch</div>
+      <div><span class="p">&gt;</span>/plugin install neoswitch@neoswitch</div>
+      <div><span class="p">&gt;</span>/neoswitch:login</div>
+      <div class="outro-divider"></div>
+      <div class="outro-section-label">Any session</div>
+      <div class="outro-daily">
+        <span>/neoswitch:on</span><span class="sep">·</span>
+        <span>/neoswitch:off</span><span class="sep">·</span>
+        <span>/neoswitch:status</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const DURATION = 36.0;
+  window.__DURATION = DURATION;
+
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const prog = (t, a, b) => clamp01((t - a) / (b - a));
+  const easeOut = (x) => 1 - Math.pow(1 - x, 3);
+  const easeInOut = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const typed = (str, t, start, end) => str.slice(0, Math.floor(clamp01((t - start) / (end - start)) * str.length + 0.0001));
+  const blink = (t) => Math.floor(t * 2) % 2 === 0 ? 1 : 0;
+
+  const el = (id) => document.getElementById(id);
+
+  const stepHeader = el('step-header');
+  const stepNum = el('step-num');
+  const stepTitle = el('step-title');
+  const termWrap = el('terminal-wrap');
+  const termFooter = el('term-footer');
+
+  const paneHook = el('pane-hook');
+
+  const paneInstall = el('pane-install');
+  const installCmd1 = el('install-cmd-1');
+  const installCursor1 = el('install-cursor-1');
+  const installLine2 = el('install-line-2');
+  const installCmd2 = el('install-cmd-2');
+  const installCursor2 = el('install-cursor-2');
+
+  const paneLoginWarn = el('pane-login-warn');
+  const loginCmd = el('login-cmd');
+  const loginCursor = el('login-cursor');
+  const loginWarnOut = el('login-warn-out');
+  const loginBrowserHint = el('login-browser-hint');
+
+  const paneLoginOk = el('pane-login-ok');
+
+  const paneChat = el('pane-chat');
+  const chatCmd = el('chat-cmd');
+  const chatCursor = el('chat-cursor');
+  const chatTool = el('chat-tool');
+  const chatReply = el('chat-reply');
+
+  const paneToggle = el('pane-toggle');
+  const offCmd = el('off-cmd');
+  const offCursor = el('off-cursor');
+  const offOut = el('off-out');
+  const onBlock = el('on-block');
+  const onCmd = el('on-cmd');
+  const onCursor = el('on-cursor');
+  const onOut = el('on-out');
+
+  const paneStatus = el('pane-status');
+  const statusCmd = el('status-cmd');
+  const statusCursor = el('status-cursor');
+  const statusOut = el('status-out');
+
+  const outro = el('outro');
+  const outroCmdBox = el('outro-cmd-box');
+
+  const CMD_INSTALL_1 = '/plugin marketplace add yldm-ai/neo-switch';
+  const CMD_INSTALL_2 = '/plugin install neoswitch@neoswitch';
+  const CMD_LOGIN = '/neoswitch:login';
+  const CMD_CHAT = 'Find the race condition in cache.go';
+  const CMD_OFF = '/neoswitch:off';
+  const CMD_ON = '/neoswitch:on';
+  const CMD_STATUS = '/neoswitch:status';
+
+  const ALL_PANES = [paneHook, paneInstall, paneLoginWarn, paneLoginOk, paneChat, paneToggle, paneStatus];
+
+  function resetAll() {
+    stepHeader.style.opacity = '0';
+    stepHeader.style.transform = 'translateY(0px)';
+    termWrap.style.opacity = '0';
+    termWrap.style.transform = 'translate(0px, 0px)';
+    termWrap.style.top = '196px';
+    termFooter.style.opacity = '0';
+    for (const p of ALL_PANES) {
+      p.style.opacity = '0';
+      p.style.transform = 'translateY(0px)';
+    }
+    outro.style.opacity = '0';
+    outro.style.transform = 'translateY(0px)';
+    outroCmdBox.style.opacity = '0';
+    outroCmdBox.style.transform = 'translateY(0px)';
+  }
+
+  window.__seek = function seek(t) {
+    t = Math.max(0, Math.min(DURATION, t));
+    resetAll();
+
+    // Scene 0: Opening Hook (0.0 -> 4.0s)
+    // Instant visual pitch: /neoswitch:on + real Claude Code tool use + Gemini 4 Neon status bar
+    if (t < 4.0) {
+      termWrap.style.top = '142px';
+      paneHook.style.opacity = '1';
+      termFooter.style.opacity = '1';
+      if (t < 3.4) {
+        termWrap.style.opacity = '1';
+      } else {
+        const p = easeInOut(prog(t, 3.4, 4.0));
+        termWrap.style.opacity = String(1 - p);
+        termWrap.style.transform = `translateX(${-110 * p}px)`;
+      }
+      return;
+    }
+
+    // Scene 1: 1 Install (4.0 -> 8.5s)
+    if (t < 8.5) {
+      stepNum.textContent = '1';
+      stepTitle.textContent = 'Install';
+      const enter = easeOut(prog(t, 4.0, 4.5));
+      const exit = easeInOut(prog(t, 8.0, 8.5));
+      const vis = enter * (1 - exit);
+
+      stepHeader.style.opacity = String(vis);
+      stepHeader.style.transform = `translateY(${lerp(18, 0, enter) - 12 * exit}px)`;
+      termWrap.style.opacity = String(vis);
+      termWrap.style.transform = `translateX(${lerp(80, 0, enter) - 70 * exit}px)`;
+
+      paneInstall.style.opacity = '1';
+      installCmd1.textContent = typed(CMD_INSTALL_1, t, 4.55, 5.95);
+      installCursor1.style.opacity = (t >= 4.45 && t < 6.15) ? (t < 5.95 ? '1' : String(blink(t))) : '0';
+
+      if (t >= 6.15) {
+        installLine2.style.opacity = '1';
+        installCmd2.textContent = typed(CMD_INSTALL_2, t, 6.2, 7.35);
+        installCursor2.style.opacity = t < 7.35 ? '1' : String(blink(t));
+      } else {
+        installLine2.style.opacity = '0';
+        installCmd2.textContent = '';
+        installCursor2.style.opacity = '0';
+      }
+      return;
+    }
+
+    // Scene 2: 2 Sign in (8.5 -> 17.5s)
+    if (t < 17.5) {
+      stepNum.textContent = '2';
+      stepTitle.textContent = 'Sign in';
+      const enter = easeOut(prog(t, 8.5, 9.0));
+      const exit = easeInOut(prog(t, 17.0, 17.5));
+      const vis = enter * (1 - exit);
+
+      stepHeader.style.opacity = String(vis);
+      stepHeader.style.transform = `translateY(${lerp(18, 0, enter) - 12 * exit}px)`;
+      termWrap.style.opacity = String(vis);
+      termWrap.style.transform = `translateX(${lerp(80, 0, enter) - 70 * exit}px)`;
+
+      // Part 2a: /neoswitch:login + Section 6 Terms warning + browser hint (8.5 -> 13.4s)
+      if (t < 13.45) {
+        const fadeOut2a = easeInOut(prog(t, 12.95, 13.4));
+        paneLoginWarn.style.opacity = String(1 - fadeOut2a);
+        paneLoginWarn.style.transform = `translateY(${-20 * fadeOut2a}px)`;
+
+        loginCmd.textContent = typed(CMD_LOGIN, t, 9.0, 9.65);
+        loginCursor.style.opacity = t < 9.75 ? '1' : '0';
+
+        loginWarnOut.style.opacity = String(easeOut(prog(t, 9.8, 10.1)));
+        loginBrowserHint.style.opacity = String(easeOut(prog(t, 10.25, 10.55)));
+      }
+
+      // Part 2b: Sign-in completed + per-session routing + status footer lights up (13.3 -> 17.5s)
+      if (t >= 13.25) {
+        const in2b = easeOut(prog(t, 13.3, 13.75));
+        paneLoginOk.style.opacity = String(in2b);
+        paneLoginOk.style.transform = `translateY(${lerp(18, 0, in2b)}px)`;
+        termFooter.style.opacity = String(easeOut(prog(t, 13.9, 14.35)));
+      }
+      return;
+    }
+
+    // Scene 3: 3 Send your next message (17.5 -> 23.0s)
+    // Actually sends a prompt in the same session — Claude Code tools run, Gemini 4 Neon answers
+    if (t < 23.0) {
+      stepNum.textContent = '3';
+      stepTitle.textContent = 'Send your next message';
+      const enter = easeOut(prog(t, 17.5, 18.0));
+      const exit = easeInOut(prog(t, 22.45, 23.0));
+      const vis = enter * (1 - exit);
+
+      stepHeader.style.opacity = String(vis);
+      stepHeader.style.transform = `translateY(${lerp(18, 0, enter) - 12 * exit}px)`;
+      termWrap.style.opacity = String(vis);
+      termWrap.style.transform = `translateX(${lerp(80, 0, enter) - 70 * exit}px)`;
+      termFooter.style.opacity = '1';
+
+      paneChat.style.opacity = '1';
+      chatCmd.textContent = typed(CMD_CHAT, t, 18.05, 19.35);
+      chatCursor.style.opacity = t < 19.5 ? '1' : '0';
+
+      const toolIn = easeOut(prog(t, 19.6, 19.9));
+      chatTool.style.opacity = String(toolIn);
+      chatTool.style.transform = `translateY(${lerp(10, 0, toolIn)}px)`;
+
+      const replyIn = easeOut(prog(t, 20.15, 20.5));
+      chatReply.style.opacity = String(replyIn);
+      chatReply.style.transform = `translateY(${lerp(10, 0, replyIn)}px)`;
+      return;
+    }
+
+    // Scene 4: Switch & check quota anytime (23.0 -> 32.2s)
+    // Unnumbered beat: demonstrates /neoswitch:off -> /neoswitch:on (status bar dims & lights back up) -> /neoswitch:status
+    if (t < 32.2) {
+      stepNum.textContent = '';
+      stepTitle.textContent = 'Switch & check quota anytime';
+      const enter = easeOut(prog(t, 23.0, 23.45));
+      const exit = easeInOut(prog(t, 31.65, 32.2));
+      const vis = enter * (1 - exit);
+
+      stepHeader.style.opacity = String(vis);
+      stepHeader.style.transform = `translateY(${lerp(18, 0, enter) - 12 * exit}px)`;
+      termWrap.style.opacity = String(vis);
+      termWrap.style.transform = `translateX(${lerp(80, 0, enter) - 70 * exit}px)`;
+
+      // Part 4a: /neoswitch:off -> status footer turns OFF -> /neoswitch:on -> status footer lights back ON (23.0 -> 28.2s)
+      if (t < 28.3) {
+        const fadeOut4a = easeInOut(prog(t, 27.8, 28.25));
+        paneToggle.style.opacity = String(1 - fadeOut4a);
+        paneToggle.style.transform = `translateY(${-18 * fadeOut4a}px)`;
+
+        offCmd.textContent = typed(CMD_OFF, t, 23.45, 24.0);
+        offCursor.style.opacity = t < 24.1 ? '1' : '0';
+        offOut.style.opacity = String(easeOut(prog(t, 24.12, 24.35)));
+
+        if (t >= 25.15) {
+          onBlock.style.opacity = '1';
+          onCmd.textContent = typed(CMD_ON, t, 25.2, 25.7);
+          onCursor.style.opacity = t < 25.82 ? '1' : '0';
+          onOut.style.opacity = String(easeOut(prog(t, 25.85, 26.15)));
+        } else {
+          onBlock.style.opacity = '0';
+          onCmd.textContent = '';
+          onCursor.style.opacity = '0';
+          onOut.style.opacity = '0';
+        }
+
+        // Status footer visually tracks the live switch!
+        if (t < 24.12) {
+          termFooter.style.opacity = '1';
+        } else if (t < 25.85) {
+          termFooter.style.opacity = String(1 - easeOut(prog(t, 24.12, 24.45)));
+        } else {
+          termFooter.style.opacity = String(easeOut(prog(t, 25.85, 26.25)));
+        }
+      }
+
+      // Part 4b: /neoswitch:status live 5h & weekly quota bars (28.1 -> 32.2s)
+      if (t >= 28.1) {
+        const in4b = easeOut(prog(t, 28.15, 28.5));
+        paneStatus.style.opacity = String(in4b);
+        paneStatus.style.transform = `translateY(${lerp(14, 0, in4b)}px)`;
+        termFooter.style.opacity = '1';
+
+        statusCmd.textContent = typed(CMD_STATUS, t, 28.45, 29.15);
+        statusCursor.style.opacity = t < 29.25 ? '1' : '0';
+
+        const outIn = easeOut(prog(t, 29.28, 29.58));
+        statusOut.style.opacity = String(outIn);
+        statusOut.style.transform = `translateY(${lerp(10, 0, outIn)}px)`;
+      }
+      return;
+    }
+
+    // Scene 5: Outro card (32.2 -> 36.0s)
+    const outroIn = easeOut(prog(t, 32.2, 32.8));
+    outro.style.opacity = String(outroIn);
+    outro.style.transform = `translateY(${lerp(20, 0, outroIn)}px)`;
+
+    const boxIn = easeOut(prog(t, 32.95, 33.5));
+    outroCmdBox.style.opacity = String(boxIn);
+    outroCmdBox.style.transform = `translateY(${lerp(16, 0, boxIn)}px)`;
+  };
+
+  // Auto-play when opened directly in a browser; ?manual=1 pauses for headless frame capture.
+  const params = new URLSearchParams(location.search);
+  if (params.get('manual') === '1') {
+    window.__seek(0);
+  } else {
+    const start = performance.now();
+    function loop(now) {
+      const elapsed = ((now - start) / 1000) % DURATION;
+      window.__seek(elapsed);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  }
+</script>
+</body>
+</html>
