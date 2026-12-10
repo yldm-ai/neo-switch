@@ -324,10 +324,11 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 	}
 }
 
-// acquireForkSource finds the best idle session whose exact conversation key matches a prefix of keys (at least one full user+model exchange) and pins it against claim/mutation/eviction until release runs. It matches s.key directly (never s.branch) so forked sessions never inherit unrelated background exchanges.
-func (c *acpConn) acquireForkSource(keys []string, ccSession, model string) (*acpSession, int, func()) {
+// acquireForkSource finds the best idle session whose exact conversation key matches a prefix of keys strictly past minFrom (at least one full user+model exchange) and pins it against claim/mutation/eviction until release runs. It matches s.key directly (never s.branch) so forked sessions never inherit unrelated background exchanges.
+func (c *acpConn) acquireForkSource(keys []string, ccSession, model string, minFrom int) (*acpSession, int, func()) {
 	held := len(keys) - 2
-	if !c.sessionFork || held < 2 {
+	start := max(2, minFrom+1)
+	if !c.sessionFork || held < start {
 		return nil, 0, nil
 	}
 	c.mu.Lock()
@@ -344,8 +345,8 @@ func (c *acpConn) acquireForkSource(keys []string, ccSession, model string) (*ac
 		}
 	}
 	expired := c.expireLocked(time.Now())
-	at := make(map[string]int, held-1)
-	for m := 2; m <= held; m++ {
+	at := make(map[string]int, held-start+1)
+	for m := start; m <= held; m++ {
 		at[keys[m]] = m
 	}
 	var best *acpSession

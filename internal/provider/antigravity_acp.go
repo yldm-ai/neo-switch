@@ -332,8 +332,8 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			acpLogger.Warn("Antigravity conversation sent in several prompts, as it is too long for one", args...)
 		}
 		targetLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
-		if isBg {
-			// Fast background models like gemini-4-hydrogen offer xhigh; keep prompt suggestions and titles at low thinking.
+		if lowThinkingRequest(req) {
+			// Fast background models like gemini-4-hydrogen offer xhigh, and tool-bearing auxiliary summary-extraction stays on the main model where high/xhigh thinking can outlive Claude Code's background timeout; keep them at low thinking.
 			targetLevel = acp.SessionConfigValueId("low")
 		}
 		effectiveTarget := targetLevel
@@ -456,7 +456,7 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 	}
 	started := time.Now()
 	repairLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
-	if backgroundRequest(req) || (x.session.defaultLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, x.session.defaultLevel)) {
+	if lowThinkingRequest(req) || (x.session.defaultLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, x.session.defaultLevel)) {
 		repairLevel = acp.SessionConfigValueId("low")
 	}
 	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", "bytes", len(rawAnswer), "level", repairLevel, "error", malformed.cause)
@@ -495,7 +495,7 @@ const acpBranchContinued = "Your last exchange in this session was a separate ba
 // acpEnvelopeReminder nudges a continued session back to the JSON envelope format after a single plain-prose answer.
 const acpEnvelopeReminder = "Reminder: return exactly one JSON object and no markdown ({\"text\":\"...\"} or {\"tool_uses\":[...]}).\n\n"
 
-// continuation claims the idle session the request may continue (or forks a matching idle session when agy advertises session/fork), given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. It leaves x.session nil when there is none.
+// continuation claims the idle session the request may continue (or forks a matching idle session when agy advertises session/fork), given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. When a stale branched session would need multiple prompts to catch up and a closer idle fork source reduces the prompt count, it forks the closer source and closes the stale branch. It leaves x.session nil when there is none.
 func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req translate.Request, keys []string, isBg bool) ([]acpPiece, string) {
 	n := len(req.Contents)
 	if n < 2 {
@@ -506,19 +506,63 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		x.reuseMiss = "last_not_user"
 		return nil, ""
 	}
+	rawSystem, rawTools := rawContext(req)
+	systemKey, toolsKey := textKey(rawSystem), textKey(rawTools)
+	buildPieces := func(sess *acpSession, start int, isForked bool) ([]acpPiece, string) {
+		continued := acpContinued
+		if !isForked && start < n-1 {
+			continued = acpBranchContinued
+		}
+		if sess.consecutiveNoEnvelope > 0 {
+			continued += acpEnvelopeReminder
+		}
+		rawSystemToSend := rawSystem
+		systemAppended := false
+		switch {
+		case systemKey == sess.system:
+			rawSystemToSend = ""
+		case sess.systemText != "" && strings.HasPrefix(rawSystem, sess.systemText):
+			delta := strings.TrimPrefix(rawSystem, sess.systemText)
+			if strings.TrimSpace(delta) == "" {
+				rawSystemToSend = ""
+			} else {
+				rawSystemToSend = delta
+				systemAppended = true
+			}
+		}
+		rawToolsToSend := rawTools
+		toolsRemoved := toolsKey != sess.tools && rawTools == ""
+		if toolsKey == sess.tools {
+			rawToolsToSend = ""
+		}
+		system, tools := neutralizeContext(rawSystemToSend, rawToolsToSend)
+		pieces := contextPiecesForContinuation(system, systemAppended, tools, toolsRemoved)
+		r := &promptRenderer{acceptImages: x.c.imagePrompts}
+		for _, content := range req.Contents[start:] {
+			pieces = append(pieces, r.entry(content))
+		}
+		return pieces, continued
+	}
+	promptCount := func(pieces []acpPiece, systemPrompted bool, continued string) int {
+		instructions := acpAnswerInstructions
+		if systemPrompted {
+			instructions = ""
+		}
+		return len(acpPrompts(pieces, instructions, continued))
+	}
+	forkKind := sessionModelMain
+	if isBg && x.model != a.model {
+		forkKind = sessionModelBackground
+	}
 	s, from, miss := x.c.claim(keys, x.role, x.owner, x.model)
 	forked := false
 	if s == nil && x.c.sessionFork {
-		if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model); src != nil {
-			kind := sessionModelMain
-			if isBg && x.model != a.model {
-				kind = sessionModelBackground
-			}
+		if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, 1); src != nil {
 			var clone *acpSession
 			var err error
 			func() {
 				defer release()
-				clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, kind)
+				clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
 			}()
 			if err != nil {
 				acpLogger.Warn("Antigravity session fork failed; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
@@ -532,44 +576,43 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		x.reuseMiss = miss
 		return nil, ""
 	}
-	x.session = s
-	continued := acpContinued
-	if !forked && from < n-1 {
-		continued = acpBranchContinued
-		x.branch = keys[n-1]
-	} else if forked && x.role == roleOther {
-		x.branch = keys[n-1]
-	}
-	if s.consecutiveNoEnvelope > 0 {
-		continued += acpEnvelopeReminder
-	}
-	rawSystem, rawTools := rawContext(req)
-	systemKey, toolsKey := textKey(rawSystem), textKey(rawTools)
-	rawSystemToSend := rawSystem
-	systemAppended := false
-	switch {
-	case systemKey == s.system:
-		rawSystemToSend = ""
-	case s.systemText != "" && strings.HasPrefix(rawSystem, s.systemText):
-		delta := strings.TrimPrefix(rawSystem, s.systemText)
-		if strings.TrimSpace(delta) == "" {
-			rawSystemToSend = ""
-		} else {
-			rawSystemToSend = delta
-			systemAppended = true
+	pieces, continued := buildPieces(s, from, forked)
+	if !forked && from < n-1 && x.c.sessionFork {
+		if stalePrompts := promptCount(pieces, s.systemPrompted, continued); stalePrompts > 1 {
+			if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, from); src != nil {
+				var clone *acpSession
+				var srcPieces []acpPiece
+				var srcContinued string
+				var err error
+				shouldFork := false
+				func() {
+					defer release()
+					srcPieces, srcContinued = buildPieces(src, srcFrom, true)
+					if promptCount(srcPieces, x.c.systemPromptAppend, srcContinued) >= stalePrompts {
+						return
+					}
+					shouldFork = true
+					clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
+				}()
+				if shouldFork {
+					if err != nil {
+						acpLogger.Warn("Antigravity session fork failed; continuing existing branch session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
+					} else {
+						stale := s
+						go x.c.closeSessions([]*acpSession{stale})
+						s, from, forked = clone, srcFrom, true
+						x.model = s.model
+						pieces, continued = srcPieces, srcContinued
+					}
+				}
+			}
 		}
 	}
-	toolsRemoved := toolsKey != s.tools && rawTools == ""
-	if toolsKey == s.tools {
-		rawTools = ""
+	x.session = s
+	if (!forked && from < n-1) || (forked && x.role == roleOther) {
+		x.branch = keys[n-1]
 	}
 	s.system, s.systemText, s.tools = systemKey, rawSystem, toolsKey
-	system, tools := neutralizeContext(rawSystemToSend, rawTools)
-	pieces := contextPiecesForContinuation(system, systemAppended, tools, toolsRemoved)
-	r := &promptRenderer{acceptImages: x.c.imagePrompts}
-	for _, content := range req.Contents[from:] {
-		pieces = append(pieces, r.entry(content))
-	}
 	return pieces, continued
 }
 
