@@ -483,3 +483,45 @@ func TestStreamClientCancelUnblocksAndCancelsUpstream(t *testing.T) {
 		t.Fatal("streamMessage did not exit after client cancel")
 	}
 }
+
+func TestDecodeMidConversationToolChangesBetaHeader(t *testing.T) {
+	body := `{
+		"model":"claude-opus","max_tokens":64,
+		"tools":[
+			{"name":"Read","input_schema":{"type":"object"}},
+			{"name":"DeferredToolPlaceholder","defer_loading":true,"input_schema":{"type":"object"}},
+			{"name":"mcp__docs__batch","defer_loading":true,"input_schema":{"type":"object"}}
+		],
+		"messages":[
+			{"role":"user","content":"hi"},
+			{"role":"system","content":[
+				{"type":"text","text":"ready"},
+				{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__docs__batch"}}
+			]}
+		]
+	}`
+	backend := &fakeBackend{
+		response: &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ok"}}},
+			FinishReason: genai.FinishReasonStop,
+		}}},
+		count: 42,
+	}
+	h := NewHandler(Config{Token: "secret", Backend: backend})
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		rec := post(t, h, path, body, "anthropic-beta", "claude-code-20250219, mid-conversation-tool-changes-2026-07-01", "Authorization", "Bearer secret")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, body = %s", path, rec.Code, rec.Body.String())
+		}
+		if backend.got.Config == nil || len(backend.got.Config.Tools) != 1 {
+			t.Fatalf("%s tools = %+v", path, backend.got.Config)
+		}
+		var names []string
+		for _, d := range backend.got.Config.Tools[0].FunctionDeclarations {
+			names = append(names, d.Name)
+		}
+		if strings.Join(names, ",") != "Read,mcp__docs__batch" {
+			t.Fatalf("%s active tools = %v, want [Read mcp__docs__batch]", path, names)
+		}
+	}
+}

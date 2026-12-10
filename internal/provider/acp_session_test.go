@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -777,7 +778,7 @@ func TestACPSessionForkAuxiliaryCrossModelAndFallback(t *testing.T) {
 		}
 		claimed := make(chan *acpSession, 1)
 		go func() {
-			got, _, _ := c.claim(keys, roleMain, "cc1\x00main", "m1")
+			got, _, _, _ := c.claim(keys, roleMain, "cc1\x00main", "m1")
 			claimed <- got
 		}()
 		select {
@@ -793,6 +794,358 @@ func TestACPSessionForkAuxiliaryCrossModelAndFallback(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("claim did not unblock after fork release")
+		}
+	})
+}
+
+func TestACPCompactionPrefixReuseAndOrphanReaping(t *testing.T) {
+	// 1. Subagent compaction owner must stay scoped to the agent, not main.
+	if role, owner := originRole(translate.Origin{Session: "cc1", Class: "compaction", Agent: "sub-7"}); role != roleCompaction || owner != "cc1\x00agent\x00sub-7" {
+		t.Fatalf("subagent compaction originRole = (%v, %q), want (roleCompaction, cc1\x00agent\x00sub-7)", role, owner)
+	}
+	if role, owner := originRole(translate.Origin{Session: "cc1", Class: "compaction"}); role != roleCompaction || owner != "cc1\x00main" {
+		t.Fatalf("main compaction originRole = (%v, %q), want (roleCompaction, cc1\x00main)", role, owner)
+	}
+
+	// 2. compactionSkip boundary checks (exact, 1..maxCompactionSkip, >maxCompactionSkip, and skip > remaining).
+	t.Run("compactionSkip boundaries", func(t *testing.T) {
+		var msgs []*genai.Content
+		for i := 0; i < 20; i++ {
+			role := genai.Role(genai.RoleUser)
+			if i%2 == 1 {
+				role = genai.RoleModel
+			}
+			msgs = append(msgs, genai.NewContentFromText(fmt.Sprintf("m%d", i), role))
+		}
+		fullKeys := historyKeys(msgs)
+		s := &acpSession{}
+		recordHistoryKeys(s, fullKeys)
+		if skip, ok := compactionSkip(s, fullKeys[20]); !ok || skip != 0 {
+			t.Fatalf("exact: got (%d, %t), want (0, true)", skip, ok)
+		}
+		if skip, ok := compactionSkip(s, fullKeys[19]); !ok || skip != 1 {
+			t.Fatalf("skip=1: got (%d, %t), want (1, true)", skip, ok)
+		}
+		if skip, ok := compactionSkip(s, fullKeys[20-maxCompactionSkip]); !ok || skip != maxCompactionSkip {
+			t.Fatalf("skip=max: got (%d, %t), want (%d, true)", skip, ok, maxCompactionSkip)
+		}
+		if _, ok := compactionSkip(s, fullKeys[20-maxCompactionSkip-1]); ok {
+			t.Fatal("skip > maxCompactionSkip must not match")
+		}
+		if _, ok := compactionSkip(s, fullKeys[0]); ok {
+			t.Fatal("empty prefix key must never match")
+		}
+		// Short session (4 messages): skip=2 keeps m=2 (2<=2 ok), skip=3 keeps m=1 (3>1 rejected).
+		shortKeys := historyKeys(msgs[:4])
+		short := &acpSession{}
+		recordHistoryKeys(short, shortKeys)
+		if skip, ok := compactionSkip(short, shortKeys[2]); !ok || skip != 2 {
+			t.Fatalf("short skip=2: got (%d, %t), want (2, true)", skip, ok)
+		}
+		if _, ok := compactionSkip(short, shortKeys[1]); ok {
+			t.Fatal("short skip=3 > remaining(1) must not match")
+		}
+	})
+
+	// 3. End-to-end claim path (no session/fork): skip=1 (preserved last reply) and skip=2 (merged user+compact) reuse main session; roleMain rewind does NOT.
+	t.Run("claim path reuses main session on preserved-tail compaction (skip=1 and skip=2) without enabling roleMain rewind", func(t *testing.T) {
+		a := newFakeACP(t, "system-prompt-append")
+		type seen struct {
+			Session string `json:"session"`
+			Prompts int    `json:"prompts"`
+			Prompt  string `json:"prompt"`
+		}
+		decode := func(t *testing.T, resp *genai.GenerateContentResponse) seen {
+			t.Helper()
+			var s seen
+			if err := json.Unmarshal([]byte(generatedText(t, resp)), &s); err != nil {
+				t.Fatalf("unmarshal %q: %v", generatedText(t, resp), err)
+			}
+			return s
+		}
+
+		// Build a 2-turn (4-message) conversation.
+		r1 := from(toolsRequest(strings.Repeat("history-body ", 400), "Read"), "main", "main")
+		resp1, err := a.Generate(context.Background(), r1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1 := decode(t, resp1)
+		r2 := from(continueWith(r1, generatedText(t, resp1), "turn 2 input"), "main", "main")
+		resp2, err := a.Generate(context.Background(), r2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2 := decode(t, resp2)
+		if s2.Session != s1.Session || s2.Prompts != 2 {
+			t.Fatalf("turn 2: %+v, want session %s prompt 2", s2, s1.Session)
+		}
+
+		// Negative: roleMain rewind (dropping last reply) must NOT prefix-reuse s1.
+		rewindMain := r2
+		rewindMain.Contents = append(slices.Clone(r2.Contents), genai.NewContentFromText("edited prompt", genai.RoleUser))
+		// Wait: keep main session untouched by testing on a second ccSession first, then test compaction on cc1.
+		// Check directly via claim that roleMain rejects skip=1 while roleCompaction accepts it.
+		keysSkip1 := historyKeys(append(slices.Clone(r2.Contents), genai.NewContentFromText("Summarize up to turn 2.", genai.RoleUser)))
+		if got, _, _, miss := a.conn.claim(keysSkip1, roleMain, "cc1\x00main", a.model); got != nil || miss != "key_mismatch" {
+			t.Fatalf("roleMain skip=1 must not match: got=%v miss=%q", got, miss)
+		}
+
+		// Compaction with skip=1 (drops last assistant reply, matching Claude Code's preservedSegment): reuses s1 in 1 prompt!
+		compact1 := from(translate.Request{
+			Config:   r2.Config,
+			Contents: append(slices.Clone(r2.Contents), genai.NewContentFromText("Summarize the earlier conversation.", genai.RoleUser)),
+		}, "compaction", "main")
+		respC1, err := a.Generate(context.Background(), compact1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc1 := decode(t, respC1)
+		if sc1.Session != s1.Session || sc1.Prompts != 3 {
+			t.Fatalf("skip=1 compaction did not reuse main session: %+v after %+v", sc1, s2)
+		}
+		if !strings.Contains(sc1.Prompt, acpCompactionSkipOne) || strings.Contains(sc1.Prompt, "history-body") {
+			t.Fatalf("skip=1 compaction prompt expected acpCompactionSkipOne without history replay, got prefix %q", sc1.Prompt[:min(len(sc1.Prompt), 240)])
+		}
+
+		// Build another 2-turn conversation and test skip=2 (last user message merged with compaction instruction).
+		r3 := from(toolsRequest(strings.Repeat("second-body ", 400), "Read"), "main", "main")
+		resp3, err := a.Generate(context.Background(), r3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s3 := decode(t, resp3)
+		r4 := from(continueWith(r3, generatedText(t, resp3), "turn 2 tool result"), "main", "main")
+		resp4, err := a.Generate(context.Background(), r4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s4 := decode(t, resp4)
+		if s4.Session != s3.Session {
+			t.Fatalf("turn 2: %+v, want %s", s4, s3.Session)
+		}
+		// Merged user message replaces r4's last user + model reply -> held = 2, skip = 2.
+		compact2 := from(translate.Request{
+			Config: r4.Config,
+			Contents: append(slices.Clone(r4.Contents[:2]),
+				genai.NewContentFromText("turn 2 tool result\nSummarize now.", genai.RoleUser)),
+		}, "compaction", "main")
+		respC2, err := a.Generate(context.Background(), compact2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc2 := decode(t, respC2)
+		if sc2.Session != s3.Session || sc2.Prompts != 3 {
+			t.Fatalf("skip=2 compaction did not reuse main session: %+v after %+v", sc2, s4)
+		}
+		if !strings.Contains(sc2.Prompt, "Disregard the last 2 messages") || strings.Contains(sc2.Prompt, "second-body") {
+			t.Fatalf("skip=2 compaction prompt expected skip-2 preamble without history replay, got prefix %q", sc2.Prompt[:min(len(sc2.Prompt), 240)])
+		}
+	})
+
+	// 4. Fork-first path (sessionFork=true): compaction forks main without destroying it until delivered, then reaps main + aux on delivery.
+	t.Run("fork-first preserves main on cancel and reaps main+aux on delivery", func(t *testing.T) {
+		a := newFakeACP(t, "fork-history")
+		a.background = "gemini-a-flash"
+		a.backgroundExplicit = true
+		r1 := from(toolsRequest(strings.Repeat("fork-compact ", 300), "Read"), "main", "main")
+		resp1, err := a.Generate(context.Background(), r1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1 := strings.Fields(generatedText(t, resp1))[0]
+		r2 := from(continueWith(r1, generatedText(t, resp1), "turn 2"), "main", "main")
+		resp2, err := a.Generate(context.Background(), r2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Also create an idle auxiliary session and an unrelated subagent session for cc1.
+		rAux := from(continueWith(r2, generatedText(t, resp2), "extract memory"), "auxiliary", "summary-extraction")
+		if _, err := a.Generate(context.Background(), rAux); err != nil {
+			t.Fatal(err)
+		}
+		rSub := textRequest("subagent work")
+		rSub.Origin = translate.Origin{Session: "cc1", Class: "subagent", Agent: "agent-9"}
+		respSub, err := a.Generate(context.Background(), rSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sSub := strings.Fields(generatedText(t, respSub))[0]
+
+		// Compaction with skip=1 forks s1 and delivers -> reaps s1 and aux, keeps subagent sSub.
+		compact := from(translate.Request{
+			Config:   r2.Config,
+			Contents: append(slices.Clone(r2.Contents), genai.NewContentFromText("Summarize.", genai.RoleUser)),
+		}, "compaction", "main")
+		respC, err := a.Generate(context.Background(), compact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(generatedText(t, respC))
+		if fields[0] == s1 || fields[1] != "1" || !strings.Contains(generatedText(t, respC), "parent="+s1) {
+			t.Fatalf("expected compaction to fork %s in 1 prompt, got %q", s1, generatedText(t, respC))
+		}
+		a.conn.mu.Lock()
+		var hasMain, hasAux, hasSub bool
+		for _, idle := range a.conn.idle {
+			if string(idle.id) == s1 {
+				hasMain = true
+			}
+			if idle.auxiliary && idle.ccSession == "cc1" {
+				hasAux = true
+			}
+			if string(idle.id) == sSub {
+				hasSub = true
+			}
+		}
+		a.conn.mu.Unlock()
+		if hasMain || hasAux || !hasSub {
+			t.Fatalf("after compaction delivery: hasMain=%t hasAux=%t hasSub=%t; want false, false, true", hasMain, hasAux, hasSub)
+		}
+	})
+
+	// 5. Fork failure behavior: stale fork error drops dead source and starts fresh; non-stale fork error falls back to claiming main session directly.
+	t.Run("stale fork error drops dead source and starts fresh", func(t *testing.T) {
+		a := newFakeACP(t, "fork-fail")
+		r1 := from(toolsRequest("hello world", "Read"), "main", "main")
+		resp1, err := a.Generate(context.Background(), r1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1 := strings.Fields(generatedText(t, resp1))[0]
+		r2 := from(continueWith(r1, generatedText(t, resp1), "turn 2"), "main", "main")
+		if _, err := a.Generate(context.Background(), r2); err != nil {
+			t.Fatal(err)
+		}
+		compact := from(translate.Request{
+			Config:   r2.Config,
+			Contents: append(slices.Clone(r2.Contents), genai.NewContentFromText("Summarize.", genai.RoleUser)),
+		}, "compaction", "main")
+		respC, err := a.Generate(context.Background(), compact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(generatedText(t, respC))
+		if fields[0] == s1 || fields[1] != "1" {
+			t.Fatalf("stale fork-fail compaction should start fresh instead of prompting stale %s: %q", s1, generatedText(t, respC))
+		}
+	})
+	t.Run("non-stale fork error falls back to claiming idle main session for compaction", func(t *testing.T) {
+		a := newFakeACP(t, "fork-error")
+		r1 := from(toolsRequest("hello world", "Read"), "main", "main")
+		resp1, err := a.Generate(context.Background(), r1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1 := strings.Fields(generatedText(t, resp1))[0]
+		r2 := from(continueWith(r1, generatedText(t, resp1), "turn 2"), "main", "main")
+		if _, err := a.Generate(context.Background(), r2); err != nil {
+			t.Fatal(err)
+		}
+		compact := from(translate.Request{
+			Config:   r2.Config,
+			Contents: append(slices.Clone(r2.Contents), genai.NewContentFromText("Summarize.", genai.RoleUser)),
+		}, "compaction", "main")
+		respC, err := a.Generate(context.Background(), compact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(generatedText(t, respC))
+		if fields[0] != s1 || fields[1] != "3" {
+			t.Fatalf("non-stale fork-error compaction did not fall back to claiming %s: %q", s1, generatedText(t, respC))
+		}
+	})
+
+	// 6. Forced miss (mutated history) still reaps pre-compaction main on delivery, does NOT reap on subagent compaction or undelivered compaction, and respects forking/started guards.
+	t.Run("orphan reaping guards and subagent isolation", func(t *testing.T) {
+		now := time.Now()
+		c := &acpConn{}
+		sMainOld := &acpSession{id: "main-old", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", idleSince: now.Add(-time.Minute)}
+		sMainNew := &acpSession{id: "main-new", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", idleSince: now.Add(time.Second)}
+		sMainPinned := &acpSession{id: "main-pinned", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", forking: 1, idleSince: now.Add(-time.Minute)}
+		sAuxOld := &acpSession{id: "aux-old", owner: "cc1\x00auxiliary\x00summary-extraction", ccSession: "cc1", auxiliary: true, model: "m1", idleSince: now.Add(-time.Minute)}
+		sSubOld := &acpSession{id: "sub-old", owner: "cc1\x00agent\x00a1", ccSession: "cc1", model: "m1", idleSince: now.Add(-time.Minute)}
+		sOtherCC := &acpSession{id: "cc2-main", owner: "cc2\x00main", ccSession: "cc2", main: true, model: "m1", idleSince: now.Add(-time.Minute)}
+		c.idle = []*acpSession{sMainOld, sMainNew, sMainPinned, sAuxOld, sSubOld, sOtherCC}
+
+		// Subagent compaction must reap ONLY sub-old, never touching main-old or aux-old.
+		c.reapCompacted("cc1\x00agent\x00a1", "cc1", false, now)
+		if slices.Contains(c.idle, sSubOld) {
+			t.Fatal("subagent compaction must reap its own pre-compaction session")
+		}
+		if !slices.Contains(c.idle, sMainOld) || !slices.Contains(c.idle, sAuxOld) {
+			t.Fatal("subagent compaction must not reap parent main or auxiliary sessions")
+		}
+
+		// Undelivered main compaction must NOT reap anything.
+		c.active = 1
+		xFail := &acpExchange{c: c, session: &acpSession{id: "fresh-c"}, role: roleCompaction, owner: "cc1\x00main", ccSession: "cc1", started: now, result: acp.PromptResponse{StopReason: acp.StopReasonEndTurn}}
+		xFail.end([]*genai.Part{{Text: "summary"}}, false)
+		if !slices.Contains(c.idle, sMainOld) || !slices.Contains(c.idle, sAuxOld) {
+			t.Fatal("undelivered compaction must not reap idle sessions")
+		}
+
+		// Delivered main compaction reaps main-old and aux-old, but preserves main-new (after started), main-pinned (forking>0), and cc2-main.
+		c.active = 1
+		xOK := &acpExchange{c: c, session: &acpSession{id: "fresh-c2"}, role: roleCompaction, owner: "cc1\x00main", ccSession: "cc1", started: now, result: acp.PromptResponse{StopReason: acp.StopReasonEndTurn}}
+		xOK.end([]*genai.Part{{Text: "summary"}}, true)
+		if slices.Contains(c.idle, sMainOld) || slices.Contains(c.idle, sAuxOld) {
+			t.Fatal("delivered main compaction must reap pre-compaction main and auxiliary sessions")
+		}
+		if !slices.Contains(c.idle, sMainNew) || !slices.Contains(c.idle, sMainPinned) || !slices.Contains(c.idle, sOtherCC) {
+			t.Fatalf("unexpectedly reaped protected sessions; remaining=%d", len(c.idle))
+		}
+	})
+
+	// 7. claim() waits for forking>0 and reports expired specifically on the compaction prefix-skip path.
+	t.Run("claim forking wait and expired miss on compaction skip path", func(t *testing.T) {
+		c := &acpConn{sessionFork: true}
+		c.cond = sync.NewCond(&c.mu)
+		contents := []*genai.Content{
+			genai.NewContentFromText("u1", genai.RoleUser),
+			genai.NewContentFromText("a1", genai.RoleModel),
+			genai.NewContentFromText("u2", genai.RoleUser),
+			genai.NewContentFromText("a2", genai.RoleModel),
+		}
+		fullKeys := historyKeys(contents)
+		s := &acpSession{id: "m1", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", forking: 1, idleSince: time.Now()}
+		recordHistoryKeys(s, fullKeys)
+		c.idle = []*acpSession{s}
+
+		compactKeys := historyKeys(append(slices.Clone(contents[:3]), genai.NewContentFromText("summarize", genai.RoleUser)))
+		done := make(chan int, 1)
+		go func() {
+			got, _, skip, _ := c.claim(compactKeys, roleCompaction, "cc1\x00main", "m1")
+			if got != s {
+				done <- -1
+				return
+			}
+			done <- skip
+		}()
+		select {
+		case <-done:
+			t.Fatal("compaction prefix claim returned while forking > 0")
+		case <-time.After(30 * time.Millisecond):
+		}
+		c.mu.Lock()
+		s.forking = 0
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		select {
+		case skip := <-done:
+			if skip != 1 {
+				t.Fatalf("compaction prefix claim skip = %d, want 1", skip)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("compaction prefix claim did not unblock")
+		}
+
+		// Expired compaction prefix session reports miss == "expired".
+		sExp := &acpSession{id: "m-exp", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", idleSince: time.Now().Add(-acpMainIdleTimeout - time.Minute)}
+		recordHistoryKeys(sExp, fullKeys)
+		c.idle = []*acpSession{sExp}
+		if got, _, _, miss := c.claim(compactKeys, roleCompaction, "cc1\x00main", "m1"); got != nil || miss != "expired" {
+			t.Fatalf("expired compaction prefix: got=%v miss=%q, want nil/expired", got, miss)
 		}
 	})
 }

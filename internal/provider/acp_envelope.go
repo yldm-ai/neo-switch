@@ -2,6 +2,7 @@ package provider
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -98,8 +99,107 @@ func contextPieces(system, tools string, updated bool) []acpPiece {
 	return pieces
 }
 
-// contextPiecesForContinuation labels changed system instructions and tool definitions for a continued session. When systemAppended is true, system holds only the suffix appended since the previous prompt rather than a full replacement. When toolsRemoved is true, the earlier session held tool definitions that this request no longer offers.
-func contextPiecesForContinuation(system string, systemAppended bool, tools string, toolsRemoved bool) []acpPiece {
+// toolDeclarationSnapshot returns an immutable name->SHA256 snapshot and ordered declarations for cfg.Tools when cfg.Tools consists solely of unique FunctionDeclarations matching rawTools. ok is false when delta tracking cannot safely represent cfg.Tools (duplicate names or non-function tool fields).
+func toolDeclarationSnapshot(cfg *genai.GenerateContentConfig, rawTools string) (map[string][32]byte, []*genai.FunctionDeclaration, bool) {
+	if cfg == nil || len(cfg.Tools) == 0 {
+		return nil, nil, true
+	}
+	var decls []*genai.FunctionDeclaration
+	for _, tool := range cfg.Tools {
+		if tool == nil || len(tool.FunctionDeclarations) == 0 {
+			return nil, nil, false
+		}
+		decls = append(decls, tool.FunctionDeclarations...)
+	}
+	if len(decls) == 0 {
+		return nil, nil, false
+	}
+	single, err := json.Marshal([]*genai.Tool{{FunctionDeclarations: decls}})
+	if err != nil || string(single)+"\n" != rawTools {
+		return nil, nil, false
+	}
+	hashes := make(map[string][32]byte, len(decls))
+	for _, decl := range decls {
+		if decl == nil || decl.Name == "" {
+			return nil, nil, false
+		}
+		if _, dup := hashes[decl.Name]; dup {
+			return nil, nil, false
+		}
+		b, err := json.Marshal(decl)
+		if err != nil {
+			return nil, nil, false
+		}
+		hashes[decl.Name] = sha256.Sum256(b)
+	}
+	return hashes, decls, true
+}
+
+// diffTools compares a session's previous tool hashes against the current request's declarations.
+func diffTools(prev, curHashes map[string][32]byte, curDecls []*genai.FunctionDeclaration) (addedOrUpdated []*genai.FunctionDeclaration, removed []string, unchanged int) {
+	for _, decl := range curDecls {
+		if prevHash, ok := prev[decl.Name]; ok && prevHash == curHashes[decl.Name] {
+			unchanged++
+			continue
+		}
+		addedOrUpdated = append(addedOrUpdated, decl)
+	}
+	for name := range prev {
+		if _, ok := curHashes[name]; !ok {
+			removed = append(removed, name)
+		}
+	}
+	slices.Sort(removed)
+	return addedOrUpdated, removed, unchanged
+}
+
+// toolPiecesForContinuation returns the neutralized tool definition pieces to send on a continued or forked session: nothing when unchanged or purely reordered, a tools-unavailable note when cleared, incremental added/updated and removed deltas when smaller than a full replacement, or the full replacement otherwise.
+func toolPiecesForContinuation(prevHashes map[string][32]byte, prevToolsKey, curToolsKey, rawTools string, curHashes map[string][32]byte, curDecls []*genai.FunctionDeclaration, canDelta bool) []acpPiece {
+	if curToolsKey == prevToolsKey {
+		return nil
+	}
+	if rawTools == "" {
+		return []acpPiece{{text: "Claude Code tools are not available for this request; answer with text only ({\"text\":\"...\"}).\n\n"}}
+	}
+	fullPiece := acpPiece{text: "Updated Claude Code tool definitions, replacing the earlier ones:\n" + agyCommands.json(rawTools) + "\n"}
+	if !canDelta || len(prevHashes) == 0 {
+		return []acpPiece{fullPiece}
+	}
+	addedOrUpdated, removed, unchanged := diffTools(prevHashes, curHashes, curDecls)
+	if len(addedOrUpdated) == 0 && len(removed) == 0 {
+		return nil
+	}
+	if unchanged == 0 {
+		return []acpPiece{fullPiece}
+	}
+	var delta []acpPiece
+	deltaBytes := 0
+	if len(addedOrUpdated) > 0 {
+		rawAdded, err := json.Marshal([]*genai.Tool{{FunctionDeclarations: addedOrUpdated}})
+		if err != nil {
+			return []acpPiece{fullPiece}
+		}
+		text := "Updated Claude Code tool definitions (added/updated; earlier unchanged tools remain available):\n" + agyCommands.json(string(rawAdded)) + "\n\n"
+		delta = append(delta, acpPiece{text: text})
+		deltaBytes += len(text)
+	}
+	if len(removed) > 0 {
+		rawRemoved, err := json.Marshal(removed)
+		if err != nil {
+			return []acpPiece{fullPiece}
+		}
+		text := "Removed Claude Code tools (no longer available; do not call them):\n" + agyCommands.json(string(rawRemoved)) + "\n\n"
+		delta = append(delta, acpPiece{text: text})
+		deltaBytes += len(text)
+	}
+	if deltaBytes >= len(fullPiece.text) {
+		return []acpPiece{fullPiece}
+	}
+	return delta
+}
+
+// contextPiecesForContinuation labels changed system instructions and attaches pre-built tool update pieces for a continued session. When systemAppended is true, system holds only the suffix appended since the previous prompt rather than a full replacement.
+func contextPiecesForContinuation(system string, systemAppended bool, toolPieces []acpPiece) []acpPiece {
 	var pieces []acpPiece
 	if system != "" {
 		label := "Updated system instructions, replacing the earlier ones:\n"
@@ -108,11 +208,7 @@ func contextPiecesForContinuation(system string, systemAppended bool, tools stri
 		}
 		pieces = append(pieces, acpPiece{text: label + system + "\n"})
 	}
-	if tools != "" {
-		pieces = append(pieces, acpPiece{text: "Updated Claude Code tool definitions, replacing the earlier ones:\n" + tools + "\n"})
-	} else if toolsRemoved {
-		pieces = append(pieces, acpPiece{text: "Claude Code tools are not available for this request; answer with text only ({\"text\":\"...\"}).\n\n"})
-	}
+	pieces = append(pieces, toolPieces...)
 	return pieces
 }
 

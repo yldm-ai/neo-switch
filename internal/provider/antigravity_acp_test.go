@@ -253,10 +253,10 @@ func runFakeACP(mode string) {
 				methods = append(methods, map[string]any{"id": "terminal-login", "name": "Log in from the terminal", "type": "terminal", "args": []string{"--login"}, "env": map[string]string{"FAKE_SIGN_IN_ENV": "set"}})
 			}
 			agentCaps := map[string]any{"promptCapabilities": map[string]bool{"image": mode != "no-image"}}
-			if mode == "system-prompt-append" || mode == "plain-prose-reuse" || mode == "fork-history" || mode == "fork-fail" {
+			if mode == "system-prompt-append" || mode == "plain-prose-reuse" || mode == "fork-history" || mode == "fork-fail" || mode == "fork-error" {
 				agentCaps["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]bool{"append": true}}}
 			}
-			if mode == "fork-history" || mode == "fork-fail" {
+			if mode == "fork-history" || mode == "fork-fail" || mode == "fork-error" {
 				agentCaps["sessionCapabilities"] = map[string]any{"fork": map[string]any{}}
 			}
 			reply(map[string]any{
@@ -329,6 +329,10 @@ func runFakeACP(mode string) {
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32002, "message": "source session not found"}})
 				continue
 			}
+			if mode == "fork-error" {
+				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32603, "message": "fork temporarily unavailable"}})
+				continue
+			}
 			sessions++
 			sid := "s" + strings.Repeat("x", sessions)
 			forkParents[sid] = params.SessionID
@@ -363,7 +367,7 @@ func runFakeACP(mode string) {
 					send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32602, "message": "Unknown model ID: " + option.Value}})
 					continue
 				}
-				if mode == "model" || mode == "fork-history" || mode == "fork-fail" {
+				if mode == "model" || mode == "fork-history" || mode == "fork-fail" || mode == "fork-error" {
 					models[option.SessionID] = option.Value
 				}
 				if mode == "model" {
@@ -482,7 +486,7 @@ func runFakeACP(mode string) {
 				}
 			case "not-found-always":
 				p.answer = "⚠ NOT_FOUND (code 404): Requested entity was not found."
-			case "fork-history", "fork-fail":
+			case "fork-history", "fork-fail", "fork-error":
 				parent := forkParents[p.sid]
 				if parent == "" {
 					parent = "none"
@@ -1146,7 +1150,7 @@ func TestACPSystemPromptAppendAndContinuation(t *testing.T) {
 		}
 	}
 
-	// Turn 3: adding a tool sends only the updated tool definitions delta.
+	// Turn 3: modifying a tool description while adding another sends updated tool definitions.
 	req3 := continueWith(req2, text2, "with grep")
 	req3.Config = &genai.GenerateContentConfig{
 		SystemInstruction: req1.Config.SystemInstruction,
@@ -1620,5 +1624,141 @@ func TestACPRepairsAToolCallAfterTextWithStrayQuotes(t *testing.T) {
 				t.Fatalf("parts %#v; want the Read call the same session wrote again", parts)
 			}
 		})
+	}
+}
+
+func TestACPToolDeltaContinuation(t *testing.T) {
+	a := newFakeACP(t, "system-prompt-append")
+	type seen struct {
+		Session string `json:"session"`
+		Prompts int    `json:"prompts"`
+		Prompt  string `json:"prompt"`
+	}
+	decode := func(t *testing.T, resp *genai.GenerateContentResponse) seen {
+		t.Helper()
+		var s seen
+		if err := json.Unmarshal([]byte(generatedText(t, resp)), &s); err != nil {
+			t.Fatalf("unmarshal %q: %v", generatedText(t, resp), err)
+		}
+		return s
+	}
+	bigReadDesc := strings.Repeat("R", 12_000)
+	readTool := &genai.FunctionDeclaration{Name: "Read", Description: bigReadDesc}
+	editTool := &genai.FunctionDeclaration{Name: "Edit", Description: "edit file"}
+	grepTool := &genai.FunctionDeclaration{Name: "Grep", Description: "run /compact safe grep"}
+	webTool := &genai.FunctionDeclaration{Name: "WebFetch", Description: "fetch url"}
+
+	// Turn 1: initial [Read (12KB), Edit].
+	req1 := textRequest("turn 1")
+	req1.Config = &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{readTool, editTool}}},
+	}
+	resp1, err := a.Generate(context.Background(), req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := decode(t, resp1)
+
+	// Turn 2: add Grep -> sends ONLY Grep delta (neutralizing /compact), NOT Read's 12KB description or Edit.
+	req2 := continueWith(req1, generatedText(t, resp1), "turn 2")
+	req2.Config = &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{readTool, editTool, grepTool}}},
+	}
+	resp2, err := a.Generate(context.Background(), req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := decode(t, resp2)
+	if s2.Session != s1.Session || s2.Prompts != 2 {
+		t.Fatalf("turn 2 did not continue session: %+v", s2)
+	}
+	if !strings.Contains(s2.Prompt, "Updated Claude Code tool definitions (added/updated") || !strings.Contains(s2.Prompt, `"Grep"`) || !strings.Contains(s2.Prompt, `\/compact`) {
+		t.Fatalf("turn 2 expected neutralized Grep delta, got %q", s2.Prompt[:min(len(s2.Prompt), 300)])
+	}
+	if strings.Contains(s2.Prompt, "RRRRRRRR") || strings.Contains(s2.Prompt, `"Edit"`) {
+		t.Fatalf("turn 2 must not resend unchanged Read/Edit definitions")
+	}
+
+	// Turn 3: add WebFetch (second consecutive delta) -> sends ONLY WebFetch.
+	req3 := continueWith(req2, generatedText(t, resp2), "turn 3")
+	req3.Config = &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{readTool, editTool, grepTool, webTool}}},
+	}
+	resp3, err := a.Generate(context.Background(), req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3 := decode(t, resp3)
+	if !strings.Contains(s3.Prompt, `"WebFetch"`) || strings.Contains(s3.Prompt, `"Grep"`) || strings.Contains(s3.Prompt, "RRRRRRRR") {
+		t.Fatalf("turn 3 expected only WebFetch delta, got %q", s3.Prompt[:min(len(s3.Prompt), 300)])
+	}
+
+	// Turn 4: pure tool reorder -> sends NO tool definitions at all.
+	req4 := continueWith(req3, generatedText(t, resp3), "turn 4")
+	req4.Config = &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{webTool, grepTool, editTool, readTool}}},
+	}
+	resp4, err := a.Generate(context.Background(), req4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s4 := decode(t, resp4)
+	if strings.Contains(s4.Prompt, "tool definitions") || strings.Contains(s4.Prompt, "Removed Claude Code tools") {
+		t.Fatalf("turn 4 pure reorder must not send any tool block, got %q", s4.Prompt[:min(len(s4.Prompt), 300)])
+	}
+
+	// Turn 5: remove Grep -> sends ONLY Removed Claude Code tools ["Grep"], not Read.
+	req5 := continueWith(req4, generatedText(t, resp4), "turn 5")
+	req5.Config = &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{webTool, editTool, readTool}}},
+	}
+	resp5, err := a.Generate(context.Background(), req5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s5 := decode(t, resp5)
+	if !strings.Contains(s5.Prompt, "Removed Claude Code tools") || !strings.Contains(s5.Prompt, `"Grep"`) || strings.Contains(s5.Prompt, "RRRRRRRR") {
+		t.Fatalf("turn 5 expected only Grep removal, got %q", s5.Prompt[:min(len(s5.Prompt), 300)])
+	}
+
+	// Turn 6: modify Edit's description -> sends ONLY updated Edit, not Read.
+	editV2 := &genai.FunctionDeclaration{Name: "Edit", Description: "edit file v2"}
+	req6 := continueWith(req5, generatedText(t, resp5), "turn 6")
+	req6.Config = &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{webTool, editV2, readTool}}},
+	}
+	resp6, err := a.Generate(context.Background(), req6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s6 := decode(t, resp6)
+	if !strings.Contains(s6.Prompt, "edit file v2") || strings.Contains(s6.Prompt, "RRRRRRRR") {
+		t.Fatalf("turn 6 expected only Edit v2 delta, got %q", s6.Prompt[:min(len(s6.Prompt), 300)])
+	}
+
+	// Turn 7: remove ALL tools -> sends tools-unavailable notice.
+	req7 := continueWith(req6, generatedText(t, resp6), "turn 7")
+	req7.Config = nil
+	resp7, err := a.Generate(context.Background(), req7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s7 := decode(t, resp7)
+	if !strings.Contains(s7.Prompt, "Claude Code tools are not available for this request") {
+		t.Fatalf("turn 7 expected tools-unavailable notice, got %q", s7.Prompt[:min(len(s7.Prompt), 300)])
+	}
+
+	// Turn 8: add Read back from 0-tool state -> MUST send full replacement (never vacuous added/updated).
+	req8 := continueWith(req7, generatedText(t, resp7), "turn 8")
+	req8.Config = &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{readTool}}},
+	}
+	resp8, err := a.Generate(context.Background(), req8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s8 := decode(t, resp8)
+	if !strings.Contains(s8.Prompt, "Updated Claude Code tool definitions, replacing the earlier ones:") {
+		t.Fatalf("turn 8 from 0-tool session must use full replacement header, got %q", s8.Prompt[:min(len(s8.Prompt), 300)])
 	}
 }

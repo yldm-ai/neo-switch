@@ -190,7 +190,9 @@ func decode(w http.ResponseWriter, r *http.Request, config Config) (anthropic.Me
 		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid JSON: %v", err))
 		return anthropic.MessagesRequest{}, translate.Request{}, false
 	}
-	translated, err := translate.ToGemini(request)
+	translated, err := translate.ToGeminiWithOptions(request, translate.Options{
+		MidConversationToolChanges: hasBetaPrefix(r.Header.Values("anthropic-beta"), "mid-conversation-tool-changes"),
+	})
 	if err != nil {
 		message := err.Error()
 		var unsupported *translate.UnsupportedError
@@ -208,6 +210,18 @@ func decode(w http.ResponseWriter, r *http.Request, config Config) (anthropic.Me
 		Agent:   r.Header.Get("X-Claude-Code-Agent-Id"),
 	}
 	return request, translated, true
+}
+
+// hasBetaPrefix reports whether any comma-separated token in the anthropic-beta headers starts with prefix.
+func hasBetaPrefix(headers []string, prefix string) bool {
+	for _, h := range headers {
+		for _, part := range strings.Split(h, ",") {
+			if strings.HasPrefix(strings.TrimSpace(part), prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // authorized accepts the token the way Anthropic clients send it: ANTHROPIC_AUTH_TOKEN becomes a Bearer token, ANTHROPIC_API_KEY becomes x-api-key.

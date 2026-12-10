@@ -22,9 +22,9 @@ import (
 //
 // agy reads at most acpPromptBudget bytes of one prompt, while a Claude Code conversation grows far past that; an ACP session, though, keeps everything it was sent, up to agy's context window of about a million tokens. So after an answer the session stays open, filed under the conversation it now holds, and the next request of that conversation (the same messages, the answer as Claude Code echoes it, and one new user message) sends only the new message. Everything else, such as a new subagent or the first request after the daemon or agy restarted, gets a new session that reads the whole conversation, in several prompts when it is long. Losing the idle sessions therefore costs time, never correctness.
 //
-// agy cannot fork a session, yet at the end of every turn Claude Code sends background requests (a prompt suggestion, memory extraction, a summary) that carry the main thread's whole history plus a request of their own. Claude Code's hint headers (translate.Origin) say who sent each request, and sessions belong to their sender:
+// When agy advertises session/fork, auxiliary and compaction requests can clone an idle session holding a matching conversation prefix instead of replaying history. Claude Code's hint headers (translate.Origin) say who sent each request, and sessions belong to their sender:
 //   - The main thread continues only its own session, so background requests never take it and the next message never reads the conversation again.
-//   - A compaction continues the main thread's session, so its summary reads the whole conversation at the cost of one instruction; the session is closed afterwards, as the main thread starts over from the summary.
+//   - A compaction continues or forks its owner's session (matching either the exact end or a bounded trailing prefix when Claude Code preserves the final messages verbatim outside the compaction range), so its summary reads the whole conversation at the cost of one instruction. The compaction session is closed afterwards, and once delivered any older idle sessions of the compacted conversation are reaped so they do not linger.
 //   - Every other sender (a subagent, a workflow agent, one kind of background request) keeps a session of its own. A background session also remembers the point of the main history it branched from, so its next request, a turn later, sends only what the main thread did since, with a note to disregard the earlier background exchange.
 //
 // Without the headers (an older Claude Code), any request continues a session holding its conversation, and a background request may take the main thread's session, which then costs the next message a new session.
@@ -36,6 +36,8 @@ const (
 	acpIdleTimeout = 30 * time.Minute
 	// acpMainIdleTimeout is how long a main-thread or branched auxiliary session waits before expiring, covering long workflows (45-65m) and Claude Code's 1-hour cache window.
 	acpMainIdleTimeout = 2 * time.Hour
+	// maxCompactionSkip is the maximum number of trailing messages an idle session may hold past a compaction request's prefix (e.g. Claude Code's preservedSegment kept verbatim after compaction) and still be reused for that compaction.
+	maxCompactionSkip = 8
 )
 
 // acpRole is how a request may use the sessions of others.
@@ -46,7 +48,7 @@ const (
 	roleUnknown acpRole = iota
 	// roleMain: the main thread of a Claude Code session.
 	roleMain
-	// roleCompaction: a compaction of the main thread, which ends that thread's session.
+	// roleCompaction: a compaction of a thread (main or subagent), which ends that thread's pre-compaction session.
 	roleCompaction
 	// roleOther: a subagent, a workflow agent or a background request.
 	roleOther
@@ -58,6 +60,9 @@ func originRole(o translate.Origin) (acpRole, string) {
 	case o.Class == "":
 		return roleUnknown, ""
 	case o.Class == "compaction":
+		if o.Agent != "" {
+			return roleCompaction, o.Session + "\x00agent\x00" + o.Agent
+		}
 		return roleCompaction, o.Session + "\x00main"
 	case o.Agent != "":
 		return roleOther, o.Session + "\x00agent\x00" + o.Agent
@@ -77,6 +82,8 @@ type acpSession struct {
 	system, tools string
 	// systemText is the raw (pre-neutralization) system instructions string the session read last, so append-only updates can send only the newly appended suffix.
 	systemText string
+	// toolHashes maps each tool name to the SHA-256 of its raw (pre-neutralization) FunctionDeclaration JSON as last sent to the session, treated as an immutable snapshot so incremental tool deltas can be computed safely without mutating pinned idle sessions. nil when delta tracking is unavailable (e.g. duplicate names or non-function tools).
+	toolHashes map[string][32]byte
 	// level is the thought level NeoSwitch selected, or "" for agy's default.
 	level acp.SessionConfigValueId
 	// defaultLevel is the session's initial thought_level advertised by agy, used to restore the default after low-thinking replay chunks, low-thinking tool-call repairs, or when a later turn clears ThinkingLevel.
@@ -95,6 +102,9 @@ type acpSession struct {
 	auxiliary bool
 	// key is the conversation the session holds, its last answer included (historyKey).
 	key string
+	// msgCount is the number of messages hashed into key, and tailKeys[d-1] holds the prefix key d messages earlier (1 <= d <= maxCompactionSkip, never including the empty prefix), enabling compaction to reuse an idle session when Claude Code keeps a trailing preservedSegment verbatim.
+	msgCount int
+	tailKeys []string
 	// branch is, for a background session, the main history it continued last, which its next request extends.
 	branch    string
 	idleSince time.Time
@@ -223,8 +233,42 @@ func textKey(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// claim removes and returns the idle session a request may continue, with how many of the request's messages it holds already, and when none matches, a short reason for logs; nil when there is none. keys are the request's historyKeys. Sessions idle for longer than acpIdleTimeout are closed on the way.
-func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpSession, int, string) {
+// recordHistoryKeys saves the conversation's terminal key plus up to maxCompactionSkip non-empty trailing prefix keys on s.
+func recordHistoryKeys(s *acpSession, fullKeys []string) {
+	if len(fullKeys) == 0 {
+		return
+	}
+	n := len(fullKeys) - 1
+	s.key = fullKeys[n]
+	s.msgCount = n
+	nTail := min(maxCompactionSkip, max(0, n-1))
+	if nTail == 0 {
+		s.tailKeys = nil
+		return
+	}
+	s.tailKeys = make([]string, nTail)
+	for i := 0; i < nTail; i++ {
+		s.tailKeys[i] = fullKeys[n-1-i]
+	}
+}
+
+// compactionSkip reports whether s matches key either exactly (skip == 0) or at a bounded trailing prefix (1 <= skip <= maxCompactionSkip) where at least half of s's conversation is still being summarized (skip <= msgCount-skip and msgCount-skip >= 1).
+func compactionSkip(s *acpSession, key string) (int, bool) {
+	if s.key == key {
+		return 0, true
+	}
+	for i, tk := range s.tailKeys {
+		d := i + 1
+		m := s.msgCount - d
+		if tk == key && m >= 1 && d <= m {
+			return d, true
+		}
+	}
+	return 0, false
+}
+
+// claim removes and returns the idle session a request may continue, with how many of the request's messages it holds already, how many trailing messages in the session lie past that point (non-zero only for roleCompaction prefix matches), and when none matches, a short reason for logs; nil when there is none. keys are the request's historyKeys. Sessions idle for longer than acpIdleTimeout are closed on the way.
+func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpSession, int, int, string) {
 	c.mu.Lock()
 	var expired []*acpSession
 	defer func() {
@@ -265,12 +309,36 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 					break
 				}
 				c.idle = slices.Delete(c.idle, i, i+1)
-				return s, held, ""
+				return s, held, 0, ""
 			}
 		}
 		if waitForFork {
 			c.cond.Wait()
 			continue
+		}
+		if role == roleCompaction {
+			best, bestSkip := -1, 0
+			for i, s := range c.idle {
+				if s.model != model || !matchesRole(s) {
+					continue
+				}
+				skip, ok := compactionSkip(s, keys[held])
+				if !ok || skip == 0 {
+					continue
+				}
+				if best < 0 || skip < bestSkip || (skip == bestSkip && s.idleSince.After(c.idle[best].idleSince)) {
+					best, bestSkip = i, skip
+				}
+			}
+			if best >= 0 {
+				s := c.idle[best]
+				if s.forking > 0 && c.cond != nil {
+					c.cond.Wait()
+					continue
+				}
+				c.idle = slices.Delete(c.idle, best, best+1)
+				return s, held, bestSkip, ""
+			}
 		}
 		if role == roleOther {
 			// A background session continues from the main history it branched from, when this request extends it; the longest such history wins.
@@ -287,18 +355,26 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 					continue
 				}
 				c.idle = slices.Delete(c.idle, best, best+1)
-				return s, from, ""
+				return s, from, 0, ""
 			}
 		}
 		break
 	}
 	for _, s := range expired {
-		if s.key == keys[held] && s.model == model && matchesRole(s) {
-			return nil, 0, "expired"
+		if s.model != model || !matchesRole(s) {
+			continue
+		}
+		if s.key == keys[held] {
+			return nil, 0, 0, "expired"
+		}
+		if role == roleCompaction {
+			if _, ok := compactionSkip(s, keys[held]); ok {
+				return nil, 0, 0, "expired"
+			}
 		}
 	}
 	if len(c.idle) == 0 {
-		return nil, 0, "no_idle"
+		return nil, 0, 0, "no_idle"
 	}
 	var sameOwnerModel, sameOwnerOtherModel, keyOtherOwner bool
 	for _, s := range c.idle {
@@ -314,13 +390,110 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 	}
 	switch {
 	case sameOwnerModel:
-		return nil, 0, "key_mismatch"
+		return nil, 0, 0, "key_mismatch"
 	case sameOwnerOtherModel:
-		return nil, 0, "model_mismatch"
+		return nil, 0, 0, "model_mismatch"
 	case keyOtherOwner:
-		return nil, 0, "key_matches_other_owner"
+		return nil, 0, 0, "key_matches_other_owner"
 	default:
-		return nil, 0, "no_owner_session"
+		return nil, 0, 0, "no_owner_session"
+	}
+}
+
+// acquireCompactionForkSource finds the best idle session for a compaction request (exact match first, then smallest bounded trailing skip, tie-breaking by newest idleSince) and pins it against claim/mutation/eviction until release runs. Forking keeps the live owner session intact in c.idle if compaction is cancelled or retried; successful delivery reaps it in end().
+func (c *acpConn) acquireCompactionForkSource(keys []string, owner, model string) (*acpSession, int, int, func()) {
+	held := len(keys) - 2
+	if !c.sessionFork || held < 1 {
+		return nil, 0, 0, nil
+	}
+	c.mu.Lock()
+	if c.retired {
+		c.mu.Unlock()
+		return nil, 0, 0, nil
+	}
+	if c.conn != nil {
+		select {
+		case <-c.conn.Done():
+			c.mu.Unlock()
+			return nil, 0, 0, nil
+		default:
+		}
+	}
+	expired := c.expireLocked(time.Now())
+	var best *acpSession
+	bestSkip := 0
+	for _, s := range c.idle {
+		if s.model != model || (s.owner != owner && s.owner != "") {
+			continue
+		}
+		skip, ok := compactionSkip(s, keys[held])
+		if !ok {
+			continue
+		}
+		if best == nil || skip < bestSkip || (skip == bestSkip && s.idleSince.After(best.idleSince)) {
+			best, bestSkip = s, skip
+		}
+	}
+	if best == nil {
+		c.mu.Unlock()
+		if len(expired) > 0 {
+			go c.closeSessions(expired)
+		}
+		return nil, 0, 0, nil
+	}
+	best.forking++
+	c.mu.Unlock()
+	if len(expired) > 0 {
+		go c.closeSessions(expired)
+	}
+	release := func() {
+		c.mu.Lock()
+		best.forking--
+		if c.cond != nil {
+			c.cond.Broadcast()
+		}
+		c.mu.Unlock()
+	}
+	return best, held, bestSkip, release
+}
+
+// dropIdleSession removes target from c.idle if still idle and unpinned, closing it asynchronously.
+func (c *acpConn) dropIdleSession(target *acpSession) {
+	c.mu.Lock()
+	var closing []*acpSession
+	c.idle = slices.DeleteFunc(c.idle, func(s *acpSession) bool {
+		if s == target && s.forking == 0 {
+			closing = append(closing, s)
+			return true
+		}
+		return false
+	})
+	c.mu.Unlock()
+	if len(closing) > 0 {
+		go c.closeSessions(closing)
+	}
+}
+
+// reapCompacted closes idle pre-compaction sessions belonging to the compacted thread once a compaction answer is delivered, preventing orphaned sessions from lingering in c.idle and causing post-compaction key_mismatch logs.
+func (c *acpConn) reapCompacted(owner, ccSession string, isMain bool, started time.Time) {
+	if owner == "" || ccSession == "" {
+		return
+	}
+	c.mu.Lock()
+	var reaped []*acpSession
+	c.idle = slices.DeleteFunc(c.idle, func(old *acpSession) bool {
+		if old.forking > 0 || old.idleSince.After(started) {
+			return false
+		}
+		if old.owner == owner || (isMain && old.auxiliary && old.ccSession == ccSession) {
+			reaped = append(reaped, old)
+			return true
+		}
+		return false
+	})
+	c.mu.Unlock()
+	if len(reaped) > 0 {
+		go c.closeSessions(reaped)
 	}
 }
 
@@ -534,7 +707,9 @@ type acpExchange struct {
 	role      acpRole
 	owner     string
 	ccSession string
+	agent     string
 	auxiliary bool
+	started   time.Time
 	// model is the model the request asked for (modelFor).
 	model string
 	// branch is the main history a background session continues from, when it started from it or caught up with it for this request; "" when it continued its own exchange.
@@ -544,7 +719,7 @@ type acpExchange struct {
 	result    acp.PromptResponse
 }
 
-// end releases the connection. The session is kept for the conversation's next request only when answer is exactly the model turn Claude Code received and will send back; otherwise it is closed, since the next request could not match it, or would build on an answer Claude Code never saw. A compaction's session is closed too: the main thread continues from the summary.
+// end releases the connection. The session is kept for the conversation's next request only when answer is exactly the model turn Claude Code received and will send back; otherwise it is closed, since the next request could not match it, or would build on an answer Claude Code never saw. A compaction's session is closed too, and once its answer is delivered any older idle sessions of the compacted conversation are reaped as well.
 func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
 	defer x.c.release()
 	if !delivered || len(answer) == 0 || x.result.StopReason != acp.StopReasonEndTurn || x.role == roleCompaction {
@@ -552,11 +727,15 @@ func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
 			acpLogger.Warn("Antigravity turn ended without end_turn; session will not be reused", "stop_reason", x.result.StopReason)
 		}
 		x.c.closeSessions([]*acpSession{x.session})
+		if x.role == roleCompaction && delivered && len(answer) > 0 && x.result.StopReason == acp.StopReasonEndTurn {
+			x.c.reapCompacted(x.owner, x.ccSession, x.agent == "", x.started)
+		}
 		return
 	}
 	s := x.session
 	s.owner, s.ccSession, s.main, s.auxiliary = x.owner, x.ccSession, x.role == roleMain, x.auxiliary
-	s.key = historyKey(append(slices.Clone(x.contents), &genai.Content{Role: genai.RoleModel, Parts: answer}))
+	fullKeys := historyKeys(append(slices.Clone(x.contents), &genai.Content{Role: genai.RoleModel, Parts: answer}))
+	recordHistoryKeys(s, fullKeys)
 	if x.branch != "" {
 		s.branch = x.branch
 	}

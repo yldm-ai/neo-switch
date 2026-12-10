@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -291,7 +292,9 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		contents:  req.Contents,
 		model:     a.modelFor(c, req),
 		ccSession: req.Origin.Session,
+		agent:     req.Origin.Agent,
 		auxiliary: req.Origin.Class == "auxiliary" && req.Origin.Agent == "",
+		started:   time.Now(),
 	}
 	x.role, x.owner = originRole(req.Origin)
 	keys := historyKeys(req.Contents)
@@ -492,10 +495,16 @@ const acpContinued = "The conversation so far is in the previous messages of thi
 // acpBranchContinued opens the prompt of a background session that answered an earlier background request of Claude Code's.
 const acpBranchContinued = "Your last exchange in this session was a separate background request from Claude Code, not part of the conversation; disregard it and what it asked for. The conversation continues below from where it was before that request, followed by a new request.\n\n"
 
+// acpCompactionSkipOne opens a compaction prompt continuing a session that holds one trailing message (the last reply, preserved verbatim separately) past the compaction range.
+const acpCompactionSkipOne = "The conversation so far is in the previous messages of this session. Disregard the final message in this session's prior history (it is preserved separately outside the compaction range), and follow the compaction instruction below.\n\n"
+
+// acpCompactionSkipMany opens a compaction prompt continuing a session that holds multiple trailing messages past the compaction range (including when consecutive user messages merged with the compaction instruction).
+const acpCompactionSkipMany = "The conversation so far is in the previous messages of this session. Disregard the last %d messages in this session's prior history (they are outside or replaced by the message below), and follow the compaction instruction below.\n\n"
+
 // acpEnvelopeReminder nudges a continued session back to the JSON envelope format after a single plain-prose answer.
 const acpEnvelopeReminder = "Reminder: return exactly one JSON object and no markdown ({\"text\":\"...\"} or {\"tool_uses\":[...]}).\n\n"
 
-// continuation claims the idle session the request may continue (or forks a matching idle session when agy advertises session/fork), given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. When a stale branched session would need multiple prompts to catch up and a closer idle fork source reduces the prompt count, it forks the closer source and closes the stale branch. It leaves x.session nil when there is none.
+// continuation claims or forks the idle session the request may continue, given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. For compaction, it prefers forking a matching idle session (including bounded trailing prefix matches when Claude Code keeps preservedSegment verbatim) so the live owner session stays intact if compaction is cancelled or retried, falling back to claiming when session/fork is unavailable or fails. When a stale branched session would need multiple prompts to catch up and a closer idle fork source reduces the prompt count, it forks the closer source and closes the stale branch. It leaves x.session nil when there is none.
 func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req translate.Request, keys []string, isBg bool) ([]acpPiece, string) {
 	n := len(req.Contents)
 	if n < 2 {
@@ -508,9 +517,15 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	}
 	rawSystem, rawTools := rawContext(req)
 	systemKey, toolsKey := textKey(rawSystem), textKey(rawTools)
-	buildPieces := func(sess *acpSession, start int, isForked bool) ([]acpPiece, string) {
+	curToolHashes, curToolDecls, canToolDelta := toolDeclarationSnapshot(req.Config, rawTools)
+	buildPieces := func(sess *acpSession, start int, isForked bool, skipped int) ([]acpPiece, string) {
 		continued := acpContinued
-		if !isForked && start < n-1 {
+		switch {
+		case skipped == 1:
+			continued = acpCompactionSkipOne
+		case skipped > 1:
+			continued = fmt.Sprintf(acpCompactionSkipMany, skipped)
+		case !isForked && start < n-1:
 			continued = acpBranchContinued
 		}
 		if sess.consecutiveNoEnvelope > 0 {
@@ -530,13 +545,9 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 				systemAppended = true
 			}
 		}
-		rawToolsToSend := rawTools
-		toolsRemoved := toolsKey != sess.tools && rawTools == ""
-		if toolsKey == sess.tools {
-			rawToolsToSend = ""
-		}
-		system, tools := neutralizeContext(rawSystemToSend, rawToolsToSend)
-		pieces := contextPiecesForContinuation(system, systemAppended, tools, toolsRemoved)
+		system, _ := neutralizeContext(rawSystemToSend, "")
+		toolPieces := toolPiecesForContinuation(sess.toolHashes, sess.tools, toolsKey, rawTools, curToolHashes, curToolDecls, canToolDelta)
+		pieces := contextPiecesForContinuation(system, systemAppended, toolPieces)
 		r := &promptRenderer{acceptImages: x.c.imagePrompts}
 		for _, content := range req.Contents[start:] {
 			pieces = append(pieces, r.entry(content))
@@ -554,8 +565,40 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	if isBg && x.model != a.model {
 		forkKind = sessionModelBackground
 	}
-	s, from, miss := x.c.claim(keys, x.role, x.owner, x.model)
-	forked := false
+	var (
+		s       *acpSession
+		from    int
+		skipped int
+		miss    string
+		forked  bool
+	)
+	if x.role == roleCompaction && x.c.sessionFork {
+		if src, srcFrom, srcSkip, release := x.c.acquireCompactionForkSource(keys, x.owner, x.model); src != nil {
+			var clone *acpSession
+			var err error
+			func() {
+				defer release()
+				clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
+			}()
+			if err != nil {
+				if isStaleSessionRPCError(err, x.model) {
+					acpLogger.Warn("Antigravity compaction fork source was rejected as stale; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
+					x.c.dropIdleSession(src)
+					miss = "stale_session"
+				} else {
+					acpLogger.Warn("Antigravity compaction fork failed; claiming idle session instead", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
+					s, from, skipped, miss = x.c.claim(keys, x.role, x.owner, x.model)
+				}
+			} else {
+				s, from, skipped, forked = clone, srcFrom, srcSkip, true
+				x.model = s.model
+			}
+		} else {
+			s, from, skipped, miss = x.c.claim(keys, x.role, x.owner, x.model)
+		}
+	} else {
+		s, from, skipped, miss = x.c.claim(keys, x.role, x.owner, x.model)
+	}
 	if s == nil && x.c.sessionFork {
 		if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, 1); src != nil {
 			var clone *acpSession
@@ -567,7 +610,7 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 			if err != nil {
 				acpLogger.Warn("Antigravity session fork failed; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
 			} else {
-				s, from, forked = clone, srcFrom, true
+				s, from, skipped, forked = clone, srcFrom, 0, true
 				x.model = s.model
 			}
 		}
@@ -576,8 +619,8 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		x.reuseMiss = miss
 		return nil, ""
 	}
-	pieces, continued := buildPieces(s, from, forked)
-	if !forked && from < n-1 && x.c.sessionFork {
+	pieces, continued := buildPieces(s, from, forked, skipped)
+	if !forked && from < n-1 && skipped == 0 && x.c.sessionFork {
 		if stalePrompts := promptCount(pieces, s.systemPrompted, continued); stalePrompts > 1 {
 			if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, from); src != nil {
 				var clone *acpSession
@@ -587,7 +630,7 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 				shouldFork := false
 				func() {
 					defer release()
-					srcPieces, srcContinued = buildPieces(src, srcFrom, true)
+					srcPieces, srcContinued = buildPieces(src, srcFrom, true, 0)
 					if promptCount(srcPieces, x.c.systemPromptAppend, srcContinued) >= stalePrompts {
 						return
 					}
@@ -609,10 +652,15 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		}
 	}
 	x.session = s
-	if (!forked && from < n-1) || (forked && x.role == roleOther) {
+	if (!forked && from < n-1 && skipped == 0) || (forked && x.role == roleOther) {
 		x.branch = keys[n-1]
 	}
 	s.system, s.systemText, s.tools = systemKey, rawSystem, toolsKey
+	if canToolDelta {
+		s.toolHashes = curToolHashes
+	} else {
+		s.toolHashes = nil
+	}
 	return pieces, continued
 }
 
@@ -620,6 +668,11 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 func (a *AntigravityACP) freshPieces(s *acpSession, req translate.Request, acceptImages bool) []acpPiece {
 	rawSystem, rawTools := rawContext(req)
 	s.system, s.systemText, s.tools = textKey(rawSystem), rawSystem, textKey(rawTools)
+	if hashes, _, ok := toolDeclarationSnapshot(req.Config, rawTools); ok {
+		s.toolHashes = hashes
+	} else {
+		s.toolHashes = nil
+	}
 	return conversationPieces(req, acceptImages)
 }
 
@@ -757,6 +810,9 @@ func (a *AntigravityACP) forkSession(ctx context.Context, c *acpConn, src *acpSe
 		system:                src.system,
 		systemText:            src.systemText,
 		tools:                 src.tools,
+		toolHashes:            maps.Clone(src.toolHashes),
+		msgCount:              src.msgCount,
+		tailKeys:              slices.Clone(src.tailKeys),
 		consecutiveNoEnvelope: src.consecutiveNoEnvelope,
 	}
 	if err := a.configureSessionModel(forkCtx, c, s, model, kind); err != nil {

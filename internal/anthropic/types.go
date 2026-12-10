@@ -63,14 +63,23 @@ type Message struct {
 
 type Tool struct {
 	// Type is empty for client tools. Server tools (web_search, code_execution, ...) carry a versioned type and cannot be executed by Gemini.
-	Type        string          `json:"type,omitempty"`
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Type         string          `json:"type,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	DeferLoading bool            `json:"defer_loading,omitempty"`
 	// AllowedDomains, BlockedDomains and MaxUses configure the web search server tool.
 	AllowedDomains []string `json:"allowed_domains,omitempty"`
 	BlockedDomains []string `json:"blocked_domains,omitempty"`
 	MaxUses        int      `json:"max_uses,omitempty"`
+}
+
+// SystemToolChange is the payload of tool_addition and tool_removal blocks inside mid-conversation role:"system" messages (mid-conversation-tool-changes beta).
+type SystemToolChange struct {
+	Type       string `json:"type"`
+	Name       string `json:"name,omitempty"`
+	ToolName   string `json:"tool_name,omitempty"`
+	Definition *Tool  `json:"definition,omitempty"`
 }
 
 type ToolChoice struct {
@@ -79,17 +88,19 @@ type ToolChoice struct {
 }
 
 type ContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	Thinking  string          `json:"thinking,omitempty"`
-	Signature *string         `json:"signature,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   json.RawMessage `json:"content,omitempty"`
-	IsError   bool            `json:"is_error,omitempty"`
-	Source    *Source         `json:"source,omitempty"`
+	Type      string            `json:"type"`
+	Text      string            `json:"text,omitempty"`
+	Thinking  string            `json:"thinking,omitempty"`
+	Signature *string           `json:"signature,omitempty"`
+	ID        string            `json:"id,omitempty"`
+	Name      string            `json:"name,omitempty"`
+	ToolName  string            `json:"tool_name,omitempty"`
+	Input     json.RawMessage   `json:"input,omitempty"`
+	ToolUseID string            `json:"tool_use_id,omitempty"`
+	Content   json.RawMessage   `json:"content,omitempty"`
+	IsError   bool              `json:"is_error,omitempty"`
+	Source    *Source           `json:"source,omitempty"`
+	Tool      *SystemToolChange `json:"tool,omitempty"`
 }
 
 // Source is the payload of image and document blocks.
