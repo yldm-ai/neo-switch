@@ -79,7 +79,7 @@ func TestSessionsAreNotContinuedAcrossModels(t *testing.T) {
 	}
 }
 
-// Background requests cap thinking to low so fast models that also offer xhigh (such as gemini-4-hydrogen) do not spend xhigh reasoning on prompt suggestions, while main-thread requests skip levels their model lacks.
+// Background requests and auxiliary summary-extraction cap thinking to low so neither fast models that also offer xhigh (such as gemini-4-hydrogen) nor main-model memory/away summaries stall on high/xhigh reasoning, while main-thread and named auxiliary agent requests follow Claude Code's effort setting (skipping levels their model lacks).
 func TestThoughtLevelFollowsTheSessionsModel(t *testing.T) {
 	a := newFakeACP(t, "model")
 	a.background = "gemini-a-flash"
@@ -87,6 +87,21 @@ func TestThoughtLevelFollowsTheSessionsModel(t *testing.T) {
 	req.ThinkingLevel = genai.ThinkingLevelHigh
 	if got := askModel(t, a, req); got.model != "gemini-a-flash" || got.level != "low" {
 		t.Fatalf("got %+v; background request should cap thought level to low", got)
+	}
+	mem := originRequest("extract memory", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction"}, true)
+	mem.ThinkingLevel = genai.ThinkingLevelHigh
+	if got := askModel(t, a, mem); got.model != DefaultModel || got.level != "low" {
+		t.Fatalf("tool-bearing summary-extraction = %+v, want model %s and level low", got, DefaultModel)
+	}
+	title := originRequest("name session", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction"}, false)
+	title.ThinkingLevel = genai.ThinkingLevelHigh
+	if got := askModel(t, a, title); got.model != "gemini-a-flash" || got.level != "low" {
+		t.Fatalf("tool-free summary-extraction = %+v, want model gemini-a-flash and level low", got)
+	}
+	dream := originRequest("auto dream", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction", Agent: "dream"}, false)
+	dream.ThinkingLevel = genai.ThinkingLevelHigh
+	if got := askModel(t, a, dream); got.model != DefaultModel || got.level != "high" {
+		t.Fatalf("named auxiliary agent = %+v, want model %s and level high", got, DefaultModel)
 	}
 	main := originRequest("main", translate.Origin{Session: "s", Class: "main", Kind: "main"}, true)
 	main.ThinkingLevel = genai.ThinkingLevelHigh

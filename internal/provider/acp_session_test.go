@@ -648,6 +648,68 @@ func TestACPSessionForkAuxiliaryCrossModelAndFallback(t *testing.T) {
 		if sAux2 != sAux || pAux2 != 2 {
 			t.Fatalf("aux summary turn 2: sid=%s p=%d, want reused %s at prompt 2", sAux2, pAux2, sAux)
 		}
+
+		// When main advances by more than one prompt budget, a stale branch forks main instead of replaying multiple prompts.
+		chunk := strings.Repeat("m", acpPromptBudget/2+20_000)
+		r3 := from(continueWith(r2, generatedText(t, resp2), chunk), "main", "main")
+		resp3, err := a.Generate(context.Background(), r3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r4 := from(continueWith(r3, generatedText(t, resp3), chunk), "main", "main")
+		resp4, err := a.Generate(context.Background(), r4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s4, _, _, _ := parseForkText(t, resp4)
+		if s4 != s1 {
+			t.Fatalf("main turn 4: sid=%s, want %s", s4, s1)
+		}
+		rAux3 := from(continueWith(r4, generatedText(t, resp4), "extract memory 3"), "auxiliary", "summary-extraction")
+		respAux3, err := a.Generate(context.Background(), rAux3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAux3, pAux3, lenAux3, attrsAux3 := parseForkText(t, respAux3)
+		if sAux3 == sAux || sAux3 == s1 || pAux3 != 1 || attrsAux3["parent"] != s1 || attrsAux3["model"] != a.model {
+			t.Fatalf("stale branch fork: sid=%s p=%d attrs=%v, want fresh fork of %s at prompt 1", sAux3, pAux3, attrsAux3, s1)
+		}
+		if lenAux3 >= acpPromptBudget/4 {
+			t.Fatalf("stale branch fork sent %d bytes, expected small incremental prompt", lenAux3)
+		}
+
+		// If forking main would not reduce prompt count (e.g. main lacks a large auxiliary system prompt that sAux3 already holds), keep the existing branch session.
+		auxSys := strings.Repeat("s", acpPromptBudget+20_000)
+		rAuxSys := from(continueWith(r4, generatedText(t, resp4), "load aux system"), "auxiliary", "summary-extraction")
+		rAuxSys.Config = &genai.GenerateContentConfig{
+			SystemInstruction: genai.NewContentFromText(auxSys, genai.RoleUser),
+			Tools:             r4.Config.Tools,
+		}
+		respAuxSys, err := a.Generate(context.Background(), rAuxSys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAuxSys, _, _, _ := parseForkText(t, respAuxSys)
+		r5 := from(continueWith(r4, generatedText(t, resp4), chunk), "main", "main")
+		resp5, err := a.Generate(context.Background(), r5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r6 := from(continueWith(r5, generatedText(t, resp5), chunk), "main", "main")
+		resp6, err := a.Generate(context.Background(), r6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rAux4 := from(continueWith(r6, generatedText(t, resp6), "extract memory 4"), "auxiliary", "summary-extraction")
+		rAux4.Config = rAuxSys.Config
+		respAux4, err := a.Generate(context.Background(), rAux4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAux4, pAux4, _, _ := parseForkText(t, respAux4)
+		if sAux4 != sAuxSys || pAux4 <= 1 {
+			t.Fatalf("no-gain stale fork check: sid=%s p=%d, want reused %s with >1 prompts", sAux4, pAux4, sAuxSys)
+		}
 	})
 
 	t.Run("falls back cleanly to fresh session when session/fork fails", func(t *testing.T) {
@@ -668,6 +730,28 @@ func TestACPSessionForkAuxiliaryCrossModelAndFallback(t *testing.T) {
 		if sAux == s1 || pAux != 1 || attrsAux["parent"] != "none" {
 			t.Fatalf("fork fallback: sid=%s p=%d attrs=%v, want fresh non-forked session", sAux, pAux, attrsAux)
 		}
+
+		// When main later advances > 1 prompt and fork fails again, the stale branch session is continued cleanly.
+		chunk := strings.Repeat("m", acpPromptBudget/2+20_000)
+		r2 := from(continueWith(r1, generatedText(t, resp1), chunk), "main", "main")
+		resp2, err := a.Generate(context.Background(), r2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r3 := from(continueWith(r2, generatedText(t, resp2), chunk), "main", "main")
+		resp3, err := a.Generate(context.Background(), r3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rAux2 := from(continueWith(r3, generatedText(t, resp3), "extract memory 2"), "auxiliary", "summary-extraction")
+		respAux2, err := a.Generate(context.Background(), rAux2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sAux2, pAux2, _, _ := parseForkText(t, respAux2)
+		if sAux2 != sAux || pAux2 <= 1 {
+			t.Fatalf("stale branch fork-fail fallback: sid=%s p=%d, want continued %s", sAux2, pAux2, sAux)
+		}
 	})
 
 	t.Run("claim waits while idle source session is being forked", func(t *testing.T) {
@@ -682,7 +766,12 @@ func TestACPSessionForkAuxiliaryCrossModelAndFallback(t *testing.T) {
 		s := &acpSession{id: "main-1", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", key: keys[2], idleSince: time.Now()}
 		c.idle = []*acpSession{s}
 
-		src, fromIdx, release := c.acquireForkSource(keys, "cc1", "m1")
+		// minFrom == 2 must skip and not pin s (which is at keys[2]).
+		if src, fromIdx, rel := c.acquireForkSource(keys, "cc1", "m1", 2); src != nil || fromIdx != 0 || rel != nil || s.forking != 0 {
+			t.Fatalf("acquireForkSource(minFrom=2): src=%v from=%d relNonNil=%t forking=%d", src, fromIdx, rel != nil, s.forking)
+		}
+
+		src, fromIdx, release := c.acquireForkSource(keys, "cc1", "m1", 1)
 		if src != s || fromIdx != 2 {
 			t.Fatalf("acquireForkSource: src=%v from=%d", src, fromIdx)
 		}
