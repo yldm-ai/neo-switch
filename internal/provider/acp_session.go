@@ -270,8 +270,21 @@ func compactionSkip(s *acpSession, key string) (int, bool) {
 	return 0, false
 }
 
+// keyMismatchDetail carries bounded, privacy-safe counts describing why claim returned key_mismatch.
+type keyMismatchDetail struct {
+	reqMsgs          int
+	ownerIdle        int
+	ownerMaxMsgs     int
+	ownerEmptyBranch bool
+}
+
 // claim removes and returns the idle session a request may continue, with how many of the request's messages it holds already, how many trailing messages in the session lie past that point (non-zero only for roleCompaction prefix matches), and when none matches, a short reason for logs; nil when there is none. keys are the request's historyKeys. Sessions idle for longer than acpIdleTimeout are closed on the way.
 func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpSession, int, int, string) {
+	s, from, skip, miss, _ := c.claimWithDetail(keys, role, owner, model)
+	return s, from, skip, miss
+}
+
+func (c *acpConn) claimWithDetail(keys []string, role acpRole, owner, model string) (*acpSession, int, int, string, keyMismatchDetail) {
 	c.mu.Lock()
 	var expired []*acpSession
 	defer func() {
@@ -312,7 +325,7 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 					break
 				}
 				c.idle = slices.Delete(c.idle, i, i+1)
-				return s, held, 0, ""
+				return s, held, 0, "", keyMismatchDetail{}
 			}
 		}
 		if waitForFork {
@@ -340,7 +353,7 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 					continue
 				}
 				c.idle = slices.Delete(c.idle, best, best+1)
-				return s, held, bestSkip, ""
+				return s, held, bestSkip, "", keyMismatchDetail{}
 			}
 		}
 		if role == roleOther {
@@ -358,7 +371,7 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 					continue
 				}
 				c.idle = slices.Delete(c.idle, best, best+1)
-				return s, from, 0, ""
+				return s, from, 0, "", keyMismatchDetail{}
 			}
 		}
 		break
@@ -368,22 +381,33 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 			continue
 		}
 		if s.key == keys[held] {
-			return nil, 0, 0, "expired"
+			return nil, 0, 0, "expired", keyMismatchDetail{}
 		}
 		if role == roleCompaction {
 			if _, ok := compactionSkip(s, keys[held]); ok {
-				return nil, 0, 0, "expired"
+				return nil, 0, 0, "expired", keyMismatchDetail{}
 			}
 		}
 	}
 	if len(c.idle) == 0 {
-		return nil, 0, 0, "no_idle"
+		return nil, 0, 0, "no_idle", keyMismatchDetail{}
 	}
-	var sameOwnerModel, sameOwnerOtherModel, keyOtherOwner bool
+	var (
+		sameOwnerModel, sameOwnerOtherModel, keyOtherOwner bool
+		ownerIdle, ownerMaxMsgs                            int
+		ownerNonEmptyBranch                                bool
+	)
 	for _, s := range c.idle {
 		if matchesRole(s) {
 			if s.model == model {
 				sameOwnerModel = true
+				ownerIdle++
+				if s.msgCount > ownerMaxMsgs {
+					ownerMaxMsgs = s.msgCount
+				}
+				if s.branch != "" && s.branch != keys[0] {
+					ownerNonEmptyBranch = true
+				}
 			} else {
 				sameOwnerOtherModel = true
 			}
@@ -393,13 +417,18 @@ func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpS
 	}
 	switch {
 	case sameOwnerModel:
-		return nil, 0, 0, "key_mismatch"
+		return nil, 0, 0, "key_mismatch", keyMismatchDetail{
+			reqMsgs:          len(keys) - 1,
+			ownerIdle:        ownerIdle,
+			ownerMaxMsgs:     ownerMaxMsgs,
+			ownerEmptyBranch: role == roleOther && !ownerNonEmptyBranch,
+		}
 	case sameOwnerOtherModel:
-		return nil, 0, 0, "model_mismatch"
+		return nil, 0, 0, "model_mismatch", keyMismatchDetail{}
 	case keyOtherOwner:
-		return nil, 0, 0, "key_matches_other_owner"
+		return nil, 0, 0, "key_matches_other_owner", keyMismatchDetail{}
 	default:
-		return nil, 0, 0, "no_owner_session"
+		return nil, 0, 0, "no_owner_session", keyMismatchDetail{}
 	}
 }
 
@@ -722,8 +751,9 @@ type acpExchange struct {
 	// branch is the main history a background session continues from, when it started from it or caught up with it for this request; "" when it continued its own exchange.
 	branch string
 	// reuseMiss records why continuation did not reuse an idle session, for multi-prompt new_session logs.
-	reuseMiss string
-	result    acp.PromptResponse
+	reuseMiss  string
+	missDetail keyMismatchDetail
+	result     acp.PromptResponse
 }
 
 // end releases the connection. The session is kept for the conversation's next request only when answer is exactly the model turn Claude Code received and will send back; otherwise it is closed, since the next request could not match it, or would build on an answer Claude Code never saw. A compaction's session is closed too, and once its answer is delivered any older idle sessions of the compacted conversation are reaped as well.

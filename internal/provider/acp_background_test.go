@@ -52,6 +52,8 @@ func TestBackgroundRequestsUseTheBackgroundModel(t *testing.T) {
 		{"compaction", translate.Origin{Session: "s", Class: "compaction"}, false, DefaultModel},
 		{"subagent", translate.Origin{Session: "s", Class: "subagent", Agent: "a1"}, false, DefaultModel},
 		{"agent in the background", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction", Agent: "dream"}, false, DefaultModel},
+		{"subagent summary extraction", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction", Agent: "sub-1"}, true, DefaultModel},
+		{"agent followup stays on main", translate.Origin{Session: "s", Class: "auxiliary", Kind: "followup-generation", Agent: "sub-1"}, false, DefaultModel},
 		{"older Claude Code", translate.Origin{}, false, DefaultModel},
 	} {
 		if got := askModel(t, a, originRequest(tc.name, tc.origin, tc.tools)); got.model != tc.want {
@@ -79,7 +81,7 @@ func TestSessionsAreNotContinuedAcrossModels(t *testing.T) {
 	}
 }
 
-// Background requests and auxiliary summary-extraction cap thinking to low so neither fast models that also offer xhigh (such as gemini-4-hydrogen) nor main-model memory/away summaries stall on high/xhigh reasoning, while main-thread and named auxiliary agent requests follow Claude Code's effort setting (skipping levels their model lacks).
+// Background requests and auxiliary summary-extraction (including agent-scoped subagent progress summaries) cap thinking to low so neither fast models that also offer xhigh (such as gemini-4-hydrogen) nor main-model background summaries stall on high/xhigh reasoning, while main-thread, subagent, and non-summary auxiliary agent requests follow Claude Code's effort setting (skipping levels their model lacks).
 func TestThoughtLevelFollowsTheSessionsModel(t *testing.T) {
 	a := newFakeACP(t, "model")
 	a.background = "gemini-a-flash"
@@ -98,10 +100,25 @@ func TestThoughtLevelFollowsTheSessionsModel(t *testing.T) {
 	if got := askModel(t, a, title); got.model != "gemini-a-flash" || got.level != "low" {
 		t.Fatalf("tool-free summary-extraction = %+v, want model gemini-a-flash and level low", got)
 	}
-	dream := originRequest("auto dream", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction", Agent: "dream"}, false)
-	dream.ThinkingLevel = genai.ThinkingLevelHigh
-	if got := askModel(t, a, dream); got.model != DefaultModel || got.level != "high" {
-		t.Fatalf("named auxiliary agent = %+v, want model %s and level high", got, DefaultModel)
+	subSummary := originRequest("subagent summary", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction", Agent: "sub-1"}, true)
+	subSummary.ThinkingLevel = genai.ThinkingLevelHigh
+	if got := askModel(t, a, subSummary); got.model != DefaultModel || got.level != "low" {
+		t.Fatalf("subagent summary-extraction = %+v, want model %s and level low", got, DefaultModel)
+	}
+	dreamSummary := originRequest("auto dream summary", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction", Agent: "dream"}, false)
+	dreamSummary.ThinkingLevel = genai.ThinkingLevelHigh
+	if got := askModel(t, a, dreamSummary); got.model != DefaultModel || got.level != "low" {
+		t.Fatalf("named auxiliary summary-extraction = %+v, want model %s and level low", got, DefaultModel)
+	}
+	namedAux := originRequest("auto dream", translate.Origin{Session: "s", Class: "auxiliary", Kind: "main", Agent: "dream"}, false)
+	namedAux.ThinkingLevel = genai.ThinkingLevelHigh
+	if got := askModel(t, a, namedAux); got.model != DefaultModel || got.level != "high" {
+		t.Fatalf("non-summary named auxiliary agent = %+v, want model %s and level high", got, DefaultModel)
+	}
+	subagent := originRequest("blocking subagent", translate.Origin{Session: "s", Class: "subagent", Kind: "blocking-subagent", Agent: "sub-1"}, true)
+	subagent.ThinkingLevel = genai.ThinkingLevelHigh
+	if got := askModel(t, a, subagent); got.model != DefaultModel || got.level != "high" {
+		t.Fatalf("blocking subagent = %+v, want model %s and level high", got, DefaultModel)
 	}
 	main := originRequest("main", translate.Origin{Session: "s", Class: "main", Kind: "main"}, true)
 	main.ThinkingLevel = genai.ThinkingLevelHigh

@@ -232,28 +232,17 @@ func formatAllowedTools(names map[string]struct{}) string {
 	return strings.Join(list, ", ")
 }
 
-// disambiguateQuotes asks an isolated ephemeral fast-model session which marked double quotes in tagged must be escaped.
-func (a *AntigravityACP) disambiguateQuotes(ctx context.Context, c *acpConn, syntaxErr string, names map[string]struct{}, tagged string, maxID int) ([]int, bool) {
-	stepCtx, cancel := context.WithTimeout(ctx, quoteRepairStepTimeout)
-	defer cancel()
-
-	systemAppend := ""
-	if c.systemPromptAppend {
-		systemAppend = agyCommands.text(quoteRepairSystemPrompt)
+// disambiguateQuotes asks the isolated ephemeral fast-model session s which marked double quotes in tagged must be escaped.
+func (a *AntigravityACP) disambiguateQuotes(ctx context.Context, c *acpConn, s *acpSession, round int, syntaxErr string, names map[string]struct{}, tagged string, maxID int) ([]int, bool) {
+	var prompt string
+	if round == 1 {
+		prompt = fmt.Sprintf("Allowed tool names: %s\nJSON syntax error: %s\n\n<malformed_json_excerpt>\n%s\n</malformed_json_excerpt>\n", formatAllowedTools(names), syntaxErr, tagged)
+	} else {
+		prompt = fmt.Sprintf("Another excerpt from a later offset in the same JSON. Marker IDs start fresh at 1 for this excerpt only.\nJSON syntax error: %s\n\n<malformed_json_excerpt>\n%s\n</malformed_json_excerpt>\n", syntaxErr, tagged)
 	}
-	model, kind := a.repairSessionModel(c)
-	s, err := a.newSession(stepCtx, c, model, systemAppend, kind)
-	if err != nil {
-		return nil, false
-	}
-	defer func() {
-		go c.closeSessions([]*acpSession{s})
-	}()
-
-	prompt := fmt.Sprintf("Allowed tool names: %s\nJSON syntax error: %s\n\n<malformed_json_excerpt>\n%s\n</malformed_json_excerpt>\n", formatAllowedTools(names), syntaxErr, tagged)
 	// Neutralize agy slash commands only in the display copy sent to agy; clean itself is never mutated by neutralization.
 	fullPrompt := agyCommands.text(prompt)
-	if !s.systemPrompted {
+	if round == 1 && !s.systemPrompted {
 		fullPrompt = agyCommands.text(quoteRepairSystemPrompt + "\n\n" + prompt)
 	}
 
@@ -262,7 +251,7 @@ func (a *AntigravityACP) disambiguateQuotes(ctx context.Context, c *acpConn, syn
 		raw         strings.Builder
 		sawToolCall bool
 	)
-	_, err = a.prompt(stepCtx, c, s, acpPiece{text: fullPrompt}, acp.SessionConfigValueId("low"), func(update acp.SessionUpdate) {
+	_, err := a.prompt(ctx, c, s, acpPiece{text: fullPrompt}, acp.SessionConfigValueId("low"), func(update acp.SessionUpdate) {
 		if update.ToolCall != nil {
 			mu.Lock()
 			sawToolCall = true
@@ -303,13 +292,20 @@ func validRepairedToolParts(parts []*genai.Part, names map[string]struct{}) bool
 	return hasCall
 }
 
-// repairMalformedQuotes fixes unescaped double quotes inside a large malformed tool call by asking an ephemeral fast-model session to identify bad quote markers and inserting only backslash bytes in clean.
+// repairMalformedQuotes fixes unescaped double quotes inside a large malformed tool call by asking an ephemeral fast-model session (reused across rounds of the same answer and closed when done) to identify bad quote markers and inserting only backslash bytes in clean.
 func (a *AntigravityACP) repairMalformedQuotes(ctx context.Context, x *acpExchange, rawAnswer string, names map[string]struct{}) (string, int, bool) {
 	if a.unguarded.Load() {
 		return "", 0, false
 	}
 	repairCtx, cancel := context.WithTimeout(ctx, quoteRepairTotalTimeout)
 	defer cancel()
+
+	var repairSession *acpSession
+	defer func() {
+		if repairSession != nil {
+			go x.c.closeSessions([]*acpSession{repairSession})
+		}
+	}()
 
 	current := stripCodeFence(rawAnswer)
 	prevCleanOff := -1
@@ -333,7 +329,22 @@ func (a *AntigravityACP) repairMalformedQuotes(ctx context.Context, x *acpExchan
 			return "", rounds, false
 		}
 		rounds++
-		ids, ok := a.disambiguateQuotes(repairCtx, x.c, syn.Error(), names, tagged, len(positions))
+		stepCtx, stepCancel := context.WithTimeout(repairCtx, quoteRepairStepTimeout)
+		if repairSession == nil {
+			systemAppend := ""
+			if x.c.systemPromptAppend {
+				systemAppend = agyCommands.text(quoteRepairSystemPrompt)
+			}
+			model, kind := a.repairSessionModel(x.c)
+			s, openErr := a.newSession(stepCtx, x.c, model, systemAppend, kind)
+			if openErr != nil {
+				stepCancel()
+				return "", rounds, false
+			}
+			repairSession = s
+		}
+		ids, ok := a.disambiguateQuotes(stepCtx, x.c, repairSession, rounds, syn.Error(), names, tagged, len(positions))
+		stepCancel()
 		if !ok {
 			return "", rounds, false
 		}

@@ -646,8 +646,12 @@ func runFakeACP(mode string) {
 						// Cluster 1: two unescaped quotes around "alpha" in the middle of the string.
 						p.answer = `{"escape":[1,2]}`
 					} else if strings.Contains(text, "中文") {
-						// Cluster 2: two unescaped quotes around "中文" near the end of the string.
-						p.answer = `{"escape":[1,2]}`
+						// Cluster 2: must reuse the same ephemeral repair session from cluster 1 with fresh-ID guidance.
+						if sessionPrompts[p.sid] != 2 || !strings.Contains(text, "Marker IDs start fresh at 1") {
+							p.answer = `{"unfixable":true}`
+						} else {
+							p.answer = `{"escape":[1,2]}`
+						}
 					} else {
 						p.answer = `{"unfixable":true}`
 					}
