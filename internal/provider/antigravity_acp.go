@@ -328,6 +328,12 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind, "has_agent", req.Origin.Agent != "", "has_tools", req.Config != nil && len(req.Config.Tools) > 0, "model", x.session.model}
 			if fresh && x.reuseMiss != "" && x.reuseMiss != "first_turn" {
 				args = append(args, "reuse_miss", x.reuseMiss)
+				if x.reuseMiss == "key_mismatch" && x.missDetail.ownerIdle > 0 {
+					args = append(args, "req_msgs", x.missDetail.reqMsgs, "owner_idle", x.missDetail.ownerIdle, "owner_max_msgs", x.missDetail.ownerMaxMsgs)
+					if x.role == roleOther {
+						args = append(args, "owner_empty_branch", x.missDetail.ownerEmptyBranch)
+					}
+				}
 			}
 			acpLogger.Warn("Antigravity conversation sent in several prompts, as it is too long for one", args...)
 		}
@@ -387,6 +393,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 					x.model, reqModelKind = a.requestSessionModel(c, req)
 					x.branch = ""
 					x.reuseMiss = "stale_session"
+					x.missDetail = keyMismatchDetail{}
 					fresh = true
 					retriedStale = true
 					break
@@ -578,11 +585,12 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		return len(acpPrompts(pieces, instructions, continued))
 	}
 	var (
-		s       *acpSession
-		from    int
-		skipped int
-		miss    string
-		forked  bool
+		s          *acpSession
+		from       int
+		skipped    int
+		miss       string
+		missDetail keyMismatchDetail
+		forked     bool
 	)
 	if x.role == roleCompaction && x.c.sessionFork {
 		if src, srcFrom, srcSkip, release := x.c.acquireCompactionForkSource(keys, x.owner, x.model); src != nil {
@@ -599,17 +607,17 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 					miss = "stale_session"
 				} else {
 					acpLogger.Warn("Antigravity compaction fork failed; claiming idle session instead", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
-					s, from, skipped, miss = x.c.claim(keys, x.role, x.owner, x.model)
+					s, from, skipped, miss, missDetail = x.c.claimWithDetail(keys, x.role, x.owner, x.model)
 				}
 			} else {
 				s, from, skipped, forked = clone, srcFrom, srcSkip, true
 				x.model = s.model
 			}
 		} else {
-			s, from, skipped, miss = x.c.claim(keys, x.role, x.owner, x.model)
+			s, from, skipped, miss, missDetail = x.c.claimWithDetail(keys, x.role, x.owner, x.model)
 		}
 	} else {
-		s, from, skipped, miss = x.c.claim(keys, x.role, x.owner, x.model)
+		s, from, skipped, miss, missDetail = x.c.claimWithDetail(keys, x.role, x.owner, x.model)
 	}
 	if s == nil && x.c.sessionFork {
 		if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, 1); src != nil {
@@ -629,6 +637,7 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	}
 	if s == nil {
 		x.reuseMiss = miss
+		x.missDetail = missDetail
 		return nil, ""
 	}
 	pieces, continued := buildPieces(s, from, forked, skipped)

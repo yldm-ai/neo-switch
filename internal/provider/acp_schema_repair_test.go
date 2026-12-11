@@ -274,10 +274,23 @@ func TestACPClaimMissReasons(t *testing.T) {
 		t.Fatalf("no owner session: miss=%q, want no_owner_session", miss)
 	}
 	c.idle = []*acpSession{
-		{key: "k9", owner: "ownerA", model: "m1", idleSince: now},
+		{key: "k9", owner: "ownerA", model: "m1", msgCount: 2, branch: "k0", idleSince: now},
 	}
-	if _, _, _, miss := c.claim(keys, roleOther, "ownerA", "m1"); miss != "key_mismatch" {
-		t.Fatalf("key mismatch: miss=%q, want key_mismatch", miss)
+	if _, _, _, miss, detail := c.claimWithDetail(keys, roleOther, "ownerA", "m1"); miss != "key_mismatch" || detail.reqMsgs != 2 || detail.ownerIdle != 1 || detail.ownerMaxMsgs != 2 || !detail.ownerEmptyBranch {
+		t.Fatalf("key mismatch (empty branch): miss=%q detail=%+v", miss, detail)
+	}
+	c.idle = []*acpSession{
+		{key: "k9", owner: "ownerA", model: "m1", msgCount: 2, branch: "k0", idleSince: now},
+		{key: "k8", owner: "ownerA", model: "m1", msgCount: 6, branch: "k7", idleSince: now},
+	}
+	if _, _, _, miss, detail := c.claimWithDetail(keys, roleOther, "ownerA", "m1"); miss != "key_mismatch" || detail.reqMsgs != 2 || detail.ownerIdle != 2 || detail.ownerMaxMsgs != 6 || detail.ownerEmptyBranch {
+		t.Fatalf("key mismatch (non-empty branch): miss=%q detail=%+v", miss, detail)
+	}
+	c.idle = []*acpSession{
+		{key: "k9", owner: "ownerA", model: "m1", msgCount: 4, idleSince: now},
+	}
+	if _, _, _, miss, detail := c.claimWithDetail(keys, roleMain, "ownerA", "m1"); miss != "key_mismatch" || detail.reqMsgs != 2 || detail.ownerIdle != 1 || detail.ownerMaxMsgs != 4 || detail.ownerEmptyBranch {
+		t.Fatalf("key mismatch (main): miss=%q detail=%+v", miss, detail)
 	}
 	c.idle = []*acpSession{
 		{key: "k1", owner: "ownerA", model: "m2", idleSince: now},
