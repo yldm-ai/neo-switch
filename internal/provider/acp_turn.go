@@ -84,6 +84,7 @@ func turnKeyFor(req translate.Request) [32]byte {
 	enc := json.NewEncoder(h)
 	o := req.Origin
 	_ = enc.Encode([]string{o.Session, o.Agent, o.Class, o.Kind})
+	_ = enc.Encode(o.AutoModeCheck)
 	_ = enc.Encode(req.IncludeThoughts)
 	var config genai.GenerateContentConfig
 	if req.Config != nil {
@@ -100,7 +101,11 @@ func turnKeyFor(req translate.Request) [32]byte {
 
 // turnOwner is who in Claude Code sent the request: one sender waits for one answer at a time.
 func turnOwner(o translate.Origin) string {
-	return strings.Join([]string{o.Session, o.Agent, o.Class, o.Kind}, "\x00")
+	owner := strings.Join([]string{o.Session, o.Agent, o.Class, o.Kind}, "\x00")
+	if o.AutoModeCheck {
+		return owner + "\x00auto_mode_check"
+	}
+	return owner
 }
 
 // attachTurn returns the turn answering req: the one already running or kept for the same request, or a new one. The caller must call detachTurn once it stops waiting.
@@ -392,10 +397,12 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				if decoder.streamedMismatch {
 					acpLogger.Warn("Antigravity repaired answer omitted streamed text; session will not be reused")
 				} else if decoder.inexactReason == "trailing_after_envelope" {
-					acpLogger.Warn("Antigravity answered with trailing text after the JSON envelope; session will not be reused", "trailing_bytes", decoder.trailingBytes, "trailing_kind", decoder.trailingKind)
+					acpLogger.Warn("Antigravity answered with trailing text after the JSON envelope; session will not be reused", "trailing_bytes", decoder.trailingBytes, "trailing_kind", decoder.trailingKind, "envelope_kind", decoder.envelopeKind)
 				}
 			} else if decoder.extraBraces > 0 {
 				acpLogger.Warn("Antigravity answered with extra closing braces after the JSON envelope; keeping session", "extra_braces", decoder.extraBraces)
+			} else if decoder.extraClosing != "" {
+				acpLogger.Warn("Antigravity answered with extra closing punctuation after the JSON envelope; keeping session", "extra_closing", decoder.extraClosing)
 			} else if decoder.repairedTail != "" {
 				acpLogger.Warn("Antigravity mismatched a closing bracket at the end of a tool envelope; repaired locally and keeping session", "tail_fix", decoder.repairedTail)
 			}

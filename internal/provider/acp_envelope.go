@@ -614,21 +614,23 @@ func decodeRawToolCalls(raw json.RawMessage) ([]acpToolCall, error) {
 	}
 }
 
-// parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object, trailing-text, or non-JSON answers are likewise not exact; 1-2 stray closing braces alone after one complete envelope drop nothing and keep exact = true.
+// parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object, trailing-text, or non-JSON answers are likewise not exact; 1-2 stray closing braces after one complete envelope, or a stray ] / ]} after one complete tool envelope, drop nothing and keep exact = true.
 func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 	parts, detail, err := parseAnswerDetail(raw)
 	return parts, detail.exact, err
 }
 
-// answerParseDetail reports why parseAnswer marked a response inexact or accepted stray closing braces / repaired array tails, for once-per-turn session-reuse diagnostics.
+// answerParseDetail reports why parseAnswer marked a response inexact or accepted stray closing punctuation / repaired array tails, for once-per-turn session-reuse diagnostics.
 type answerParseDetail struct {
 	exact         bool
 	inexactReason string
 	plainProse    bool
 	extraBraces   int
+	extraClosing  string
 	repairedTail  string
 	trailingBytes int
 	trailingKind  string
+	envelopeKind  string
 }
 
 // isPlainProseNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope, excluding fenced blocks, bare JSON objects/arrays/strings, or any embedded {"tool_use": / {"tool_uses": / {"text": fragment that may represent an unexecuted tool call or leaked envelope.
@@ -656,13 +658,13 @@ var (
 	toolUsesObjectStart = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_uses?"\s*:\s*\{`)
 	// toolUsesMissingBraceTail matches a tool_uses array ending in `]}` where one closing brace may be missing before `]`.
 	toolUsesMissingBraceTail = regexp.MustCompile(`(\]\s*\})\s*$`)
-	// toolUsesMissingBracketTail matches a tool_uses array ending in `}}}` where the closing `]` may be missing before the final `}`.
-	toolUsesMissingBracketTail = regexp.MustCompile(`\}\s*\}\s*(\})\s*$`)
+	// toolUsesMissingBracketTail matches a tool_uses array ending in `}}` (covering both name-first `}}}` and input-first `,"name":"..."}}`) where the closing `]` may be missing before the final `}`.
+	toolUsesMissingBracketTail = regexp.MustCompile(`\}\s*(\})\s*$`)
 	// toolUsesExtraBracketTail matches a tool_use(s) object ending in `}]}` where an unmatched `]` was written before the final `}`.
 	toolUsesExtraBracketTail = regexp.MustCompile(`\}\s*(\])\s*\}\s*$`)
 )
 
-// repairToolUsesArrayTail fixes a single bracket slip at the end of a tool envelope: a missing `}` before `]}` (`}]}` -> `}}]}`) or missing `]` before the final `}` (`}}}` -> `}}]}`) on a `tool_uses:[...]` array, or an unmatched `]` before the final `}` (`}]}` -> `}}`) on a `tool_use(s):{...}` object. Callers must verify the repaired string decodes cleanly as one complete envelope with valid tool calls.
+// repairToolUsesArrayTail fixes a single bracket slip at the end of a tool envelope: a missing `}` before `]}` (`}]}` -> `}}]}`) or missing `]` before the final `}` (`}}}` or input-first `,"name":"..."}}` -> `...}]}`) on a `tool_uses:[...]` array, or an unmatched `]` before the final `}` (`}]}` -> `}}`) on a `tool_use(s):{...}` object. Callers must verify the repaired string decodes cleanly as one complete envelope with valid tool calls.
 func repairToolUsesArrayTail(s string) (fixed, kind string, ok bool) {
 	trimmed := strings.TrimSpace(s)
 	if toolUsesArrayStart.MatchString(trimmed) {
@@ -741,6 +743,18 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
 		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope", plainProse: isPlainProseNoEnvelope(raw)}, nil
 	}
+	if len(envelopes) == 1 && !complete && len(envelopes[0].ToolUse) == 0 && len(envelopes[0].ToolUses) == 0 && textEnvelopePrefix.MatchString(clean) {
+		if toolKeyAfterText.MatchString(clean) || toolUseStart.MatchString(trailing) {
+			// An unescaped "}" inside the text closed the first object early before a tool call; only the model can tell where its tool call starts.
+			return nil, answerParseDetail{}, &malformedToolUseError{cause: errors.New("a quote inside the text is not escaped")}
+		}
+		if textEnvelopeEnd.MatchString(trailing) && !hasEmbeddedToolUse(trailing) && hasUnmatchedFinalBrace(trailing) && !endsWithValidJSONObject(trailing) {
+			if text, ok := textWithStrayQuotes(clean); ok {
+				acpLogger.Warn("Antigravity left quotes unescaped in its text; reading them as part of the text")
+				return []*genai.Part{{Text: text}}, answerParseDetail{exact: true, envelopeKind: "text"}, nil
+			}
+		}
+	}
 	detail := answerParseDetail{exact: complete && len(envelopes) == 1, repairedTail: repairedTail}
 	if len(envelopes) > 1 {
 		detail.inexactReason = "multiple_envelopes"
@@ -749,6 +763,10 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 			// 1-2 stray closing braces after one complete envelope drop no text or tool call; keep the session reusable.
 			detail.exact = true
 			detail.extraBraces = len(trailing)
+		} else if (trailing == "]}" || trailing == "]") && validToolCallsEnvelope(envelopes[0]) {
+			// A stray ] or ]} after one complete tool envelope (e.g. an input-first tool_uses object closed as if it were an array) drops nothing; keep the session reusable.
+			detail.exact = true
+			detail.extraClosing = trailing
 		} else {
 			detail.inexactReason = "trailing_after_envelope"
 			detail.trailingBytes = len(trailing)
@@ -814,6 +832,11 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 	if len(parts) == 0 {
 		return nil, answerParseDetail{}, errors.New("Antigravity ACP returned neither text nor a tool call")
 	}
+	if len(calls) > 0 {
+		detail.envelopeKind = "tool"
+	} else {
+		detail.envelopeKind = "text"
+	}
 	return parts, detail, nil
 }
 
@@ -842,6 +865,48 @@ func textWithStrayQuotes(clean string) (string, bool) {
 	}
 	text, err := decodeJSONStringBody(clean[head[1]:end[0]])
 	return text, err == nil
+}
+
+// hasEmbeddedToolUse reports whether s contains an unescaped {"tool_use": or {"tool_uses": envelope start.
+func hasEmbeddedToolUse(s string) bool {
+	for i := strings.IndexByte(s, '{'); i >= 0; i = nextByte(s, i, '{') {
+		if toolUseStart.MatchString(s[i:]) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnmatchedFinalBrace reports whether the last '}' in s is not matched by an earlier '{' in s (scanning right-to-left). In a {"text":"..."} answer split early by an unescaped "}", the final '}' closes the outer envelope so brace depth stays > 0 back to index 0; in trailing prose ending with a braced expression such as Foo{Bar: "baz"}, {"k":"v"}, or ${FOO:-"bar"}, depth reaches 0 at its opening '{'.
+func hasUnmatchedFinalBrace(s string) bool {
+	end := strings.LastIndexByte(s, '}')
+	if end < 0 {
+		return false
+	}
+	depth := 0
+	for i := end; i >= 0; i-- {
+		switch s[i] {
+		case '}':
+			depth++
+		case '{':
+			depth--
+			if depth == 0 {
+				return false
+			}
+		}
+	}
+	return depth > 0
+}
+
+// endsWithValidJSONObject reports whether any suffix of s starting at '{' is a valid standalone JSON object (also tolerating stray backslashes via repairJSONStrings). This guards against trailing prose ending with an inline JSON object whose string values themselves contain '}', e.g. {"k":"a}b"}.
+func endsWithValidJSONObject(s string) bool {
+	for i := strings.IndexByte(s, '{'); i >= 0; i = nextByte(s, i, '{') {
+		sub := s[i:]
+		if json.Valid([]byte(sub)) || json.Valid([]byte(repairJSONStrings(sub))) {
+			return true
+		}
+	}
+	return false
 }
 
 // decodeEnvelopes reads the JSON objects at the start of s, one after another. complete is false when something other than another object follows them; trailing is the trimmed remainder after the last decoded object, and err says what failed.
@@ -1247,19 +1312,21 @@ const (
 
 // envelopeDecoder turns answer chunks into text deltas as early as the envelope allows. The complete answer is still parsed at the end, which stays authoritative for tool calls.
 type envelopeDecoder struct {
-	raw           strings.Builder
-	mode          envelopeMode
-	pos           int
-	emitted       strings.Builder
+	raw              strings.Builder
+	mode             envelopeMode
+	pos              int
+	emitted          strings.Builder
 	answer           []*genai.Part
 	exact            bool
 	inexactReason    string
 	plainProse       bool
 	streamedMismatch bool
 	extraBraces      int
+	extraClosing     string
 	repairedTail     string
 	trailingBytes    int
 	trailingKind     string
+	envelopeKind     string
 	toolNames        map[string]struct{}
 }
 
@@ -1403,7 +1470,7 @@ func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, erro
 	parts, detail, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
 	d.answer, d.exact, d.inexactReason, d.plainProse = parts, detail.exact, detail.inexactReason, detail.plainProse
 	d.streamedMismatch = false
-	d.extraBraces, d.repairedTail, d.trailingBytes, d.trailingKind = detail.extraBraces, detail.repairedTail, detail.trailingBytes, detail.trailingKind
+	d.extraBraces, d.extraClosing, d.repairedTail, d.trailingBytes, d.trailingKind, d.envelopeKind = detail.extraBraces, detail.extraClosing, detail.repairedTail, detail.trailingBytes, detail.trailingKind, detail.envelopeKind
 	if err != nil || d.emitted.Len() == 0 {
 		return parts, err
 	}

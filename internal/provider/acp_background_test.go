@@ -227,6 +227,47 @@ func TestBackgroundModelSetting(t *testing.T) {
 	}
 }
 
+func TestAutoModeCheckFallbackUsesFastModelLowThinkingAndEphemeralSession(t *testing.T) {
+	t.Setenv("FAKE_ACP_MODELS", DefaultModel+",gemini-4-carbon,gemini-4-hydrogen")
+	unsetEnv(t, "NEOSWITCH_SAFEGUARD_MODEL")
+	a := newFakeACP(t, "model")
+	a.background = DefaultBackgroundModel
+
+	// Client-side Auto Mode check (even with Agent set and High effort) must use fast background model + low thinking and never linger in c.idle.
+	req := originRequest("check safety", translate.Origin{Session: "s", Class: "auxiliary", Kind: "main", Agent: "sub-1", AutoModeCheck: true}, false)
+	req.ThinkingLevel = genai.ThinkingLevelHigh
+	got := askModel(t, a, req)
+	if got.model != "gemini-4-hydrogen" || got.level != "low" {
+		t.Fatalf("auto mode check got %+v, want model=gemini-4-hydrogen level=low", got)
+	}
+	a.mu.Lock()
+	c := a.conn
+	a.mu.Unlock()
+	c.mu.Lock()
+	idleCount := len(c.idle)
+	c.mu.Unlock()
+	if idleCount != 0 {
+		t.Fatalf("c.idle has %d sessions after ephemeral auto mode check, want 0", idleCount)
+	}
+
+	// NEOSWITCH_SAFEGUARD_MODEL overrides the model used for Auto Mode checks.
+	t.Setenv("NEOSWITCH_SAFEGUARD_MODEL", "gemini-4-carbon")
+	got2 := askModel(t, a, req)
+	if got2.model != "gemini-4-carbon" || got2.level != "low" {
+		t.Fatalf("with NEOSWITCH_SAFEGUARD_MODEL got %+v, want model=gemini-4-carbon level=low", got2)
+	}
+
+	// turnKeyFor and turnOwner isolate AutoModeCheck from regular auxiliary requests sharing the same headers.
+	plainAux := originRequest("check safety", translate.Origin{Session: "s", Class: "auxiliary", Kind: "main"}, false)
+	checkAux := originRequest("check safety", translate.Origin{Session: "s", Class: "auxiliary", Kind: "main", AutoModeCheck: true}, false)
+	if turnOwner(plainAux.Origin) == turnOwner(checkAux.Origin) {
+		t.Fatalf("turnOwner collided between plain auxiliary and AutoModeCheck: %q", turnOwner(plainAux.Origin))
+	}
+	if turnKeyFor(plainAux) == turnKeyFor(checkAux) {
+		t.Fatal("turnKeyFor collided between plain auxiliary and AutoModeCheck")
+	}
+}
+
 func ptr(s string) *string { return &s }
 
 // unsetEnv removes a variable for the rest of the test; t.Setenv restores it afterwards.

@@ -86,16 +86,20 @@ var (
 	schemaInputFirstHead = regexp.MustCompile(`^\{\s*"input"\s*:\s*\{`)
 	// schemaToolUseTail closes an unanchored name-first single tool_use/tool_uses object. Extra trailing braces are not stripped here because without a structural anchor after input, a missing closing quote before `}}}` is indistinguishable from an extra `}`.
 	schemaToolUseTail = regexp.MustCompile(`(\}\s*\}\s*\})\s*$`)
-	// schemaToolUsesArrayTail closes a name-first single-element tool_uses array, optionally stripping 1-2 stray closing braces after the anchored `]}`.
-	schemaToolUsesArrayTail = regexp.MustCompile(`(\}\s*\}\s*\]\s*\})\s*\}{0,2}\s*$`)
+	// schemaToolUseExtraBracketTail closes a name-first single tool_use/tool_uses object that slipped one stray `]` before the final `}` (`}}]}` -> `}}}`), with no extra braces allowed so single-error missing quotes before `}}}]}` stay rejected.
+	schemaToolUseExtraBracketTail = regexp.MustCompile(`(\}\s*\})\s*\]\s*(\})\s*$`)
+	// schemaToolUsesArrayTail closes a name-first single-element tool_uses array, optionally stripping a stray `]}` or 1-2 stray closing braces after the anchored `]}`.
+	schemaToolUsesArrayTail = regexp.MustCompile(`(\}\s*\}\s*\]\s*\})\s*(?:\]\s*\}|\}{0,2})\s*$`)
 	// schemaToolUsesArrayExactTail closes a name-first tool_uses array without extra-brace stripping (used with trailing text or multi-call batches).
 	schemaToolUsesArrayExactTail = regexp.MustCompile(`(\}\s*\}\s*\]\s*\})\s*$`)
-	// schemaInputFirstObjTail closes an input-first single tool_use/tool_uses object, capturing the clean tail and tool name while optionally stripping 1-2 stray closing braces.
-	schemaInputFirstObjTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\})\s*\}{0,2}\s*$`)
+	// schemaInputFirstObjTail closes an input-first single tool_use/tool_uses object, capturing the clean tail and tool name while optionally stripping a stray `]}` or 1-2 stray closing braces.
+	schemaInputFirstObjTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\})\s*(?:\]\s*\}|\}{0,2})\s*$`)
+	// schemaInputFirstObjExtraBracketTail closes an input-first single tool_use/tool_uses object with a single stray `]` before the final `}` (`,"name":"..." }]}` -> `,"name":"..." }}`).
+	schemaInputFirstObjExtraBracketTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\})\s*\]\s*(\})\s*$`)
 	// schemaInputFirstObjExactTail closes an input-first single tool_use/tool_uses object without extra-brace stripping.
 	schemaInputFirstObjExactTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\})\s*$`)
-	// schemaInputFirstArrayTail closes an input-first single-element tool_uses array, capturing the clean tail and tool name while optionally stripping 1-2 stray closing braces.
-	schemaInputFirstArrayTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\]\s*\})\s*\}{0,2}\s*$`)
+	// schemaInputFirstArrayTail closes an input-first single-element tool_uses array, capturing the clean tail and tool name while optionally stripping a stray `]}` or 1-2 stray closing braces.
+	schemaInputFirstArrayTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\]\s*\})\s*(?:\]\s*\}|\}{0,2})\s*$`)
 	// schemaInputFirstArrayExactTail closes an input-first tool_uses array without extra-brace stripping.
 	schemaInputFirstArrayExactTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\]\s*\})\s*$`)
 	// schemaElemNameFirstTail closes one name-first element inside a multi-call tool_uses array.
@@ -104,6 +108,11 @@ var (
 	schemaElemInputFirstTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\})\s*$`)
 	// schemaArrayCloseTail closes the outer array and envelope without extra-brace stripping.
 	schemaArrayCloseTail = regexp.MustCompile(`(\]\s*\})\s*$`)
+	// schemaMultiEditMissingBracketTail closes a multi-Edit tool_uses array whose last element is anchored input-first (`,"name":"Edit"}}`) and omitted the closing `]` before the final `}`.
+	schemaMultiEditMissingBracketTail = regexp.MustCompile(`\}\s*,\s*"name"\s*:\s*"Edit"\s*\}\s*(\})\s*$`)
+	// schemaToolNameField extracts tool names from malformed envelopes for bounded, allowlist-filtered diagnostics.
+	schemaToolNameField = regexp.MustCompile(`"name"\s*:\s*"([^"\\]+)"`)
+
 	// schemaNextCall detects another call object inside a tool_uses array (or unescaped embedded call JSON) without filtering by known schemas, so a multi-call array is never swallowed into one call and a single Write embedding call JSON is never split.
 	schemaNextCall = regexp.MustCompile(`\}\s*,\s*\{\s*"(?:name|input)"\s*:`)
 	// schemaNextEnvelope detects a second top-level envelope so concatenated envelopes are never merged into the first call's string argument.
@@ -142,6 +151,35 @@ func schemaTailShape(rawAnswer string) string {
 		}
 	}
 	return out.String()
+}
+
+// detectedOfferedToolNames returns the deduplicated offered tool names referenced by "name":"..." fields in rawAnswer (capped at 8), so diagnostics never leak arbitrary prompt or document text.
+func detectedOfferedToolNames(rawAnswer string, allowed map[string]struct{}) []string {
+	if len(allowed) == 0 {
+		return nil
+	}
+	const maxTools = 8
+	clean := stripCodeFence(rawAnswer)
+	var found []string
+	seen := make(map[string]struct{}, maxTools)
+	for _, m := range schemaToolNameField.FindAllStringSubmatchIndex(clean, -1) {
+		if !isUnescapedQuote(clean, m[0]) {
+			continue
+		}
+		name := clean[m[2]:m[3]]
+		if _, ok := allowed[name]; !ok {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		found = append(found, name)
+		if len(found) == maxTools {
+			break
+		}
+	}
+	return found
 }
 
 // hasUnescapedMatch reports whether pat matches in s at a position whose first double quote is unescaped in s.
@@ -210,12 +248,19 @@ func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseErro
 				tailPat = schemaToolUsesArrayTail
 			}
 		}
-		tail := tailPat.FindStringSubmatchIndex(work[bodyStart:])
-		if tail == nil {
+		if tail := tailPat.FindStringSubmatchIndex(work[bodyStart:]); tail != nil {
+			body = work[bodyStart : bodyStart+tail[0]]
+			cleanTail = work[bodyStart+tail[2] : bodyStart+tail[3]]
+		} else if !inArray && trailingText == "" {
+			extra := schemaToolUseExtraBracketTail.FindStringSubmatchIndex(work[bodyStart:])
+			if extra == nil {
+				return "", 0, "envelope tail mismatch", false
+			}
+			body = work[bodyStart : bodyStart+extra[0]]
+			cleanTail = work[bodyStart+extra[2]:bodyStart+extra[3]] + work[bodyStart+extra[4]:bodyStart+extra[5]]
+		} else {
 			return "", 0, "envelope tail mismatch", false
 		}
-		body = work[bodyStart : bodyStart+tail[0]]
-		cleanTail = work[bodyStart+tail[2] : bodyStart+tail[3]]
 	} else if inputHead := schemaInputFirstHead.FindStringIndex(work[callStart:]); inputHead != nil {
 		bodyStart = callStart + inputHead[1]
 		tailPat := schemaInputFirstObjTail
@@ -229,13 +274,21 @@ func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseErro
 				tailPat = schemaInputFirstArrayTail
 			}
 		}
-		tail := tailPat.FindStringSubmatchIndex(work[bodyStart:])
-		if tail == nil {
+		if tail := tailPat.FindStringSubmatchIndex(work[bodyStart:]); tail != nil {
+			name = work[bodyStart+tail[4] : bodyStart+tail[5]]
+			body = work[bodyStart : bodyStart+tail[0]]
+			cleanTail = work[bodyStart+tail[2] : bodyStart+tail[3]]
+		} else if !inArray && trailingText == "" {
+			extra := schemaInputFirstObjExtraBracketTail.FindStringSubmatchIndex(work[bodyStart:])
+			if extra == nil {
+				return "", 0, "envelope tail mismatch", false
+			}
+			name = work[bodyStart+extra[4] : bodyStart+extra[5]]
+			body = work[bodyStart : bodyStart+extra[0]]
+			cleanTail = work[bodyStart+extra[2]:bodyStart+extra[3]] + work[bodyStart+extra[6]:bodyStart+extra[7]]
+		} else {
 			return "", 0, "envelope tail mismatch", false
 		}
-		name = work[bodyStart+tail[4] : bodyStart+tail[5]]
-		body = work[bodyStart : bodyStart+tail[0]]
-		cleanTail = work[bodyStart+tail[2] : bodyStart+tail[3]]
 	} else {
 		return "", 0, "call head mismatch", false
 	}
@@ -278,12 +331,20 @@ func repairMultiEditArray(work string, arrayOpen int, trailingText string, shape
 	if !hasEdit || arrayOpen < 0 {
 		return "", 0, false
 	}
-	closeMatch := schemaArrayCloseTail.FindStringSubmatchIndex(work[arrayOpen+1:])
-	if closeMatch == nil {
+	var arrayBody, arrayClose string
+	if closeMatch := schemaArrayCloseTail.FindStringSubmatchIndex(work[arrayOpen+1:]); closeMatch != nil {
+		arrayBody = work[arrayOpen+1 : arrayOpen+1+closeMatch[0]]
+		arrayClose = work[arrayOpen+1+closeMatch[2] : arrayOpen+1+closeMatch[3]]
+	} else if trailingText == "" {
+		mb := schemaMultiEditMissingBracketTail.FindStringSubmatchIndex(work[arrayOpen+1:])
+		if mb == nil {
+			return "", 0, false
+		}
+		arrayBody = work[arrayOpen+1 : arrayOpen+1+mb[2]]
+		arrayClose = "]}"
+	} else {
 		return "", 0, false
 	}
-	arrayBody := work[arrayOpen+1 : arrayOpen+1+closeMatch[0]]
-	arrayClose := work[arrayOpen+1+closeMatch[2] : arrayOpen+1+closeMatch[3]]
 	// Split on every unescaped call boundary first (without filtering by known schemas) so an unknown tool in the middle is never swallowed into an earlier Edit.
 	var splitCommas []int
 	for _, m := range schemaNextCall.FindAllStringIndex(arrayBody, -1) {
@@ -506,7 +567,7 @@ type repairedCallSpec struct {
 // checkRepairedCalls returns why patched is not a valid envelope carrying exactly the expected calls with their seen parameters, or "".
 func checkRepairedCalls(patched string, specs []repairedCallSpec) string {
 	parts, detail, err := parseAnswerDetail(patched)
-	if err != nil || !detail.exact || detail.extraBraces > 0 || detail.repairedTail != "" {
+	if err != nil || !detail.exact || detail.extraBraces > 0 || detail.extraClosing != "" || detail.repairedTail != "" {
 		return "still not valid JSON"
 	}
 	var calls []*genai.FunctionCall

@@ -215,31 +215,40 @@ func TestACPConsecutiveNonRewriteRepairsKeepSession(t *testing.T) {
 
 func TestParseAnswerDetailTrailingAfterEnvelope(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		raw        string
-		wantExact  bool
-		wantReason string
-		wantBraces int
-		wantBytes  int
-		wantKind   string
+		name         string
+		raw          string
+		wantExact    bool
+		wantReason   string
+		wantBraces   int
+		wantClosing  string
+		wantBytes    int
+		wantKind     string
+		wantEnvelope string
 	}{
-		{"one extra brace on tool_uses", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}`, true, "", 1, 0, ""},
-		{"two extra braces on tool_uses", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}}`, true, "", 2, 0, ""},
-		{"one extra brace on text", `{"text":"hello"}}`, true, "", 1, 0, ""},
-		{"extra brace plus duplicate tool call stays inexact", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}},{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}`, false, "duplicate_tool_call", 1, 0, ""},
-		{"three extra braces", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}}}`, false, "trailing_after_envelope", 0, 3, "closing_punct"},
-		{"bracket closing punct", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}]}`, false, "trailing_after_envelope", 0, 2, "closing_punct"},
-		{"brace followed by prose", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}} I hope this helps`, false, "trailing_after_envelope", 0, 19, "text"},
-		{"truncated second object", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}{broken`, false, "trailing_after_envelope", 0, 7, "brace_open"},
-		{"trailing code fence", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]} ` + "```", false, "trailing_after_envelope", 0, 3, "fence"},
+		{"one extra brace on tool_uses", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}`, true, "", 1, "", 0, "", "tool"},
+		{"two extra braces on tool_uses", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}}`, true, "", 2, "", 0, "", "tool"},
+		{"one extra brace on text", `{"text":"hello"}}`, true, "", 1, "", 0, "", "text"},
+		{"extra brace plus duplicate tool call stays inexact", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}},{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}`, false, "duplicate_tool_call", 1, "", 0, "", "tool"},
+		{"input-first tool_uses object with trailing ]}", `{"tool_uses":{"input":{"file_path":"a.md","content":"ok"},"name":"Write"}}]}`, true, "", 0, "]}", 0, "", "tool"},
+		{"tool_uses array with trailing ]}", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}]}`, true, "", 0, "]}", 0, "", "tool"},
+		{"tool_use object with trailing ]", `{"tool_use":{"name":"Write","input":{"file_path":"a.md","content":"ok"}}}]`, true, "", 0, "]", 0, "", "tool"},
+		{"three extra braces", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}}}}`, false, "trailing_after_envelope", 0, "", 3, "closing_punct", "tool"},
+		{"two stray brackets closing punct", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}]]}`, false, "trailing_after_envelope", 0, "", 3, "closing_punct", "tool"},
+		{"text-only envelope with trailing ]}", `{"text":"hello"}]}`, false, "trailing_after_envelope", 0, "", 2, "closing_punct", "text"},
+		{"empty tool_uses with trailing ]}", `{"text":"hello","tool_uses":[]}]}`, false, "trailing_after_envelope", 0, "", 2, "closing_punct", "text"},
+		{"null tool_use with trailing ]}", `{"text":"hello","tool_use":null}]}`, false, "trailing_after_envelope", 0, "", 2, "closing_punct", "text"},
+		{"brace followed by prose", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}} I hope this helps`, false, "trailing_after_envelope", 0, "", 19, "text", "tool"},
+		{"mixed text and tool with trailing prose", `{"text":"Writing.","tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]} extra prose`, false, "trailing_after_envelope", 0, "", 11, "text", "tool"},
+		{"truncated second object", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]}{broken`, false, "trailing_after_envelope", 0, "", 7, "brace_open", "tool"},
+		{"trailing code fence", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"ok"}}]} ` + "```", false, "trailing_after_envelope", 0, "", 3, "fence", "tool"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parts, detail, err := parseAnswerDetail(tc.raw)
-			if err != nil || len(parts) != 1 {
+			if err != nil || len(parts) == 0 {
 				t.Fatalf("parts=%#v err=%v", parts, err)
 			}
-			if detail.exact != tc.wantExact || detail.inexactReason != tc.wantReason || detail.extraBraces != tc.wantBraces || detail.trailingBytes != tc.wantBytes || detail.trailingKind != tc.wantKind {
-				t.Fatalf("detail=%+v, want exact=%v reason=%q braces=%d bytes=%d kind=%q", detail, tc.wantExact, tc.wantReason, tc.wantBraces, tc.wantBytes, tc.wantKind)
+			if detail.exact != tc.wantExact || detail.inexactReason != tc.wantReason || detail.extraBraces != tc.wantBraces || detail.extraClosing != tc.wantClosing || detail.trailingBytes != tc.wantBytes || detail.trailingKind != tc.wantKind || detail.envelopeKind != tc.wantEnvelope {
+				t.Fatalf("detail=%+v, want exact=%v reason=%q braces=%d closing=%q bytes=%d kind=%q env=%q", detail, tc.wantExact, tc.wantReason, tc.wantBraces, tc.wantClosing, tc.wantBytes, tc.wantKind, tc.wantEnvelope)
 			}
 		})
 	}
@@ -308,6 +317,18 @@ func TestParseAnswerDetailRepairsToolUsesArrayTail(t *testing.T) {
 			`{"tool_uses":[{"name":"Edit","input":{"file_path":"a.go","old_string":"x","new_string":"y"}}}`,
 			"missing_bracket",
 			1,
+		},
+		{
+			"input-first single call missing ] before final }",
+			`{"tool_uses":[{"input":{"file_path":"a.go","old_string":"x","new_string":"y"},"name":"Edit"}}`,
+			"missing_bracket",
+			1,
+		},
+		{
+			"input-first multi call missing ] before final }",
+			`{"tool_uses":[{"name":"Edit","input":{"file_path":"a.go","old_string":"x","new_string":"y"}},{"input":{"file_path":"b.go","old_string":"u","new_string":"v"},"name":"Edit"}}`,
+			"missing_bracket",
+			2,
 		},
 		{
 			"leading text plus missing brace with stray backslash",
@@ -453,6 +474,10 @@ func TestSchemaRepairHomogeneousMultiEditAndInjectionGuards(t *testing.T) {
 			"multi Edit with extra trailing brace refused",
 			`{"tool_uses":[{"name":"Edit","input":{"file_path":"a.go","old_string":"x","new_string":"say "hi""}},{"name":"Edit","input":{"file_path":"b.go","old_string":"u","new_string":"v"}}]}}`,
 		},
+		{
+			"multi Edit name-first last call missing ] refused to prevent brace stealing",
+			`{"tool_uses":[{"name":"Edit","input":{"file_path":"a.go","old_string":"x","new_string":"y"}},{"name":"Edit","input":{"file_path":"a.json","old_string":"x","new_string":"{"a":"b"}}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if patched, _, reason, ok := escapeStrayQuotesBySchema(tc.raw, malformedCall, schemaShapes); ok {
@@ -461,5 +486,95 @@ func TestSchemaRepairHomogeneousMultiEditAndInjectionGuards(t *testing.T) {
 				t.Fatalf("reason=%q, want multiple tool calls in tool_uses", reason)
 			}
 		})
+	}
+}
+
+func TestSchemaRepairExtraBracketAndInputFirstMultiEditMissingBracket(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantBody string
+	}{
+		{
+			"name-first tool_uses object with stray bracket before final brace",
+			`{"tool_uses":{"name":"Write","input":{"file_path":"doc.md","content":"say "hi" and {"k":"v"}"}}}]}`,
+			``, // adversarial below
+		},
+		{
+			"name-first tool_uses object with stray bracket",
+			`{"tool_uses":{"name":"Write","input":{"file_path":"doc.md","content":"say "hi" here"}}]}`,
+			`say "hi" here`,
+		},
+		{
+			"input-first tool_uses object with trailing ]}",
+			`{"tool_uses":{"input":{"file_path":"doc.md","content":"say "hi" here"},"name":"Write"}}]}`,
+			`say "hi" here`,
+		},
+		{
+			"input-first tool_uses object with stray ] before final }",
+			`{"tool_uses":{"input":{"file_path":"doc.md","content":"say "hi" here"},"name":"Write"}]}`,
+			`say "hi" here`,
+		},
+		{
+			"name-first single tool_uses array with trailing ]}",
+			`{"tool_uses":[{"name":"Write","input":{"file_path":"doc.md","content":"say "hi" here"}}]}]}`,
+			`say "hi" here`,
+		},
+		{
+			"input-first single tool_uses array with trailing ]}",
+			`{"tool_uses":[{"input":{"file_path":"doc.md","content":"say "hi" here"},"name":"Write"}]}]}`,
+			`say "hi" here`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.wantBody == "" {
+				// Extra brace + stray bracket on unanchored name-first object must be refused.
+				if patched, _, _, ok := escapeStrayQuotesBySchema(tc.raw, malformedCall, schemaShapes); ok {
+					t.Fatalf("expected refusal, got %s", patched)
+				}
+				return
+			}
+			args := schemaRepairArgs(t, tc.raw)
+			if args["file_path"] != "doc.md" || args["content"] != tc.wantBody {
+				t.Fatalf("args=%#v, want content=%q", args, tc.wantBody)
+			}
+		})
+	}
+
+	// Single-error missing closing quote before }}]} must stay rejected (zero brace-stealing).
+	for _, bad := range []struct{ name, raw, wantReason string }{
+		{"missing quote before }}]}", `{"tool_uses":{"name":"Write","input":{"file_path":"a.json","content":"{"a":"b"}}}]}`, "the last value does not end with a quote"},
+		{"missing quote on array content before }}]}", `{"tool_uses":{"name":"Write","input":{"file_path":"a.json","content":"[{"a":"b"}]}}]}`, "the last value does not end with a quote"},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			if patched, _, reason, ok := escapeStrayQuotesBySchema(bad.raw, malformedCall, schemaShapes); ok {
+				t.Fatalf("expected refusal, got %s", patched)
+			} else if reason != bad.wantReason {
+				t.Fatalf("reason=%q, want %q", reason, bad.wantReason)
+			}
+		})
+	}
+
+	// Anchored input-first last Edit missing ] in homogeneous multi-Edit array is repaired deterministically.
+	multiMissing := `{"tool_uses":[` +
+		`{"name":"Edit","input":{"file_path":"a.go","old_string":"x","new_string":"say "one""}},` +
+		`{"input":{"file_path":"b.go","old_string":"u","new_string":"say "two""},"name":"Edit"}}`
+	patched, escaped, reason, ok := escapeStrayQuotesBySchema(multiMissing, malformedCall, schemaShapes)
+	if !ok || escaped != 4 {
+		t.Fatalf("multiMissing: ok=%v escaped=%d reason=%q", ok, escaped, reason)
+	}
+	parts, detail, err := parseAnswerDetail(patched)
+	if err != nil || !detail.exact || detail.extraBraces != 0 || detail.extraClosing != "" || detail.repairedTail != "" {
+		t.Fatalf("parseAnswerDetail: parts=%#v detail=%+v err=%v", parts, detail, err)
+	}
+	if len(parts) != 2 || parts[0].FunctionCall.Args["new_string"] != `say "one"` || parts[1].FunctionCall.Args["new_string"] != `say "two"` {
+		t.Fatalf("parts=%#v", parts)
+	}
+
+	// detectedOfferedToolNames only emits deduplicated, bounded, unescaped allowlisted tool names.
+	allowed := map[string]struct{}{"Edit": {}, "Write": {}, "Read": {}}
+	detected := detectedOfferedToolNames(`{"tool_uses":[{"name":"Write","input":{"content":"secret {\"name\":\"Pwned\"} and \"name\":\"Read\""}},{"name":"Pwned"},{"name":"Edit"},{"name":"Write"}]}`, allowed)
+	if !slices.Equal(detected, []string{"Write", "Edit"}) {
+		t.Fatalf("detected=%v, want [Write Edit]", detected)
 	}
 }

@@ -281,6 +281,60 @@ func TestStrayQuotesInText(t *testing.T) {
 	}
 }
 
+// An unescaped "}" inside a {"text":"..."} answer closes the first decodeEnvelopes pass early; parseAnswerDetail must recover the full text without truncating it, while never corrupting genuine trailing prose that happens to end with a braced expression or silently dropping a following tool call.
+func TestStrayQuoteBraceInText(t *testing.T) {
+	for _, tc := range []struct{ name, answer, want string }{
+		{"unescaped quote-brace mid-text", `{"text":"Look at "} and then more text."}`, `Look at "} and then more text.`},
+		{"stray backslash before unescaped quote-brace", `{"text":"Path C:\users and "} then {\"k\":\"v\"} done."}`, `Path C:\users and "} then {"k":"v"} done.`},
+		{"unescaped quote-brace with balanced inline object later", `{"text":"Look at "} and here is {"k":"v"} inline."}`, `Look at "} and here is {"k":"v"} inline.`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, detail, err := parseAnswerDetail(tc.answer)
+			if err != nil || !detail.exact || detail.envelopeKind != "text" || len(parts) != 1 || parts[0].Text != tc.want {
+				t.Fatalf("parseAnswerDetail: parts=%#v detail=%+v err=%v; want %q", parts, detail, err, tc.want)
+			}
+			var d envelopeDecoder
+			var streamed strings.Builder
+			for i := range len(tc.answer) {
+				streamed.WriteString(d.feed(tc.answer[i : i+1]))
+			}
+			rest, err := d.finish(acp.PromptResponse{StopReason: acp.StopReasonEndTurn})
+			if err != nil || !d.exact {
+				t.Fatalf("finish: exact=%v err=%v", d.exact, err)
+			}
+			for _, part := range rest {
+				streamed.WriteString(part.Text)
+			}
+			if streamed.String() != tc.want {
+				t.Fatalf("streamed=%q, want %q", streamed.String(), tc.want)
+			}
+		})
+	}
+
+	// Trailing prose after a finished text envelope must NOT be merged even if it ends in "}.
+	for _, tc := range []struct{ name, answer, wantText string }{
+		{"trailing prose ending with JSON object", "{\"text\":\"Done.\"}\nHere is {\"k\":\"v\"}", "Done."},
+		{"trailing prose ending with Go struct literal", "{\"text\":\"Done.\"}\nIn Go: Foo{Bar: \"baz\"}", "Done."},
+		{"trailing prose ending with shell expansion", "{\"text\":\"Done.\"}\nUse ${FOO:-\"bar\"}", "Done."},
+		{"trailing prose ending with JSON with stray backslash", "{\"text\":\"Done.\"}\nReturn {\"path\":\"C:\\users\"}", "Done."},
+		{"trailing prose ending with JSON object containing brace in string", "{\"text\":\"Done.\"}\nHere is {\"k\":\"a}b\"}", "Done."},
+		{"envelope with explicit null tool_use followed by trailing text", `{"text":"a","tool_use":null} more"}`, "a"},
+	} {
+		t.Run("no-corrupt/"+tc.name, func(t *testing.T) {
+			parts, detail, err := parseAnswerDetail(tc.answer)
+			if err != nil || detail.exact || detail.inexactReason != "trailing_after_envelope" || detail.envelopeKind != "text" || len(parts) != 1 || parts[0].Text != tc.wantText {
+				t.Fatalf("parts=%#v detail=%+v err=%v; want inexact trailing_after_envelope text=%q", parts, detail, err, tc.wantText)
+			}
+		})
+	}
+
+	// Unescaped "}" inside text before a tool call must report malformedToolUseError rather than silently dropping the tool call.
+	var malformed *malformedToolUseError
+	if _, _, err := parseAnswerDetail(`{"text":"See {\"a\":\"b"} now.","tool_use":{"name":"Read","input":{}}}`); !errors.As(err, &malformed) {
+		t.Fatalf("unescaped quote-brace before tool_use: err=%v, want malformedToolUseError", err)
+	}
+}
+
 // The streamed text of an envelope with stray backslashes is what parseAnswer reads, so nothing is lost or repeated at the end.
 func TestEnvelopeDecoderStreamsStrayBackslashes(t *testing.T) {
 	for _, answer := range []string{

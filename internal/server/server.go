@@ -203,13 +203,44 @@ func decode(w http.ResponseWriter, r *http.Request, config Config) (anthropic.Me
 		return anthropic.MessagesRequest{}, translate.Request{}, false
 	}
 	translated.IncludeThoughts = config.ShowThinking.IncludeFor(request)
+	class := r.Header.Get("X-Claude-Code-Request-Class")
 	translated.Origin = translate.Origin{
-		Session: r.Header.Get("X-Claude-Code-Session-Id"),
-		Class:   r.Header.Get("X-Claude-Code-Request-Class"),
-		Kind:    r.Header.Get("X-Claude-1p-Request-Class"),
-		Agent:   r.Header.Get("X-Claude-Code-Agent-Id"),
+		Session:       r.Header.Get("X-Claude-Code-Session-Id"),
+		Class:         class,
+		Kind:          r.Header.Get("X-Claude-1p-Request-Class"),
+		Agent:         r.Header.Get("X-Claude-Code-Agent-Id"),
+		AutoModeCheck: isAutoModeCheckRequest(class, request),
 	}
 	return request, translated, true
+}
+
+// isAutoModeCheckRequest reports whether a decoded Messages request matches Claude Code's client-side Auto Mode safety check (CLAUDE_CODE_AUTO_MODE_SERVER=0): an auxiliary request without tools that wraps the conversation in standalone "<transcript>\n" and "</transcript>\n" text blocks.
+func isAutoModeCheckRequest(class string, req anthropic.MessagesRequest) bool {
+	if class != "auxiliary" || len(req.Tools) > 0 {
+		return false
+	}
+	opened := false
+	for _, message := range req.Messages {
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(message.Content, &blocks) != nil {
+			continue
+		}
+		for _, block := range blocks {
+			if block.Type != "text" {
+				continue
+			}
+			switch {
+			case block.Text == "<transcript>\n":
+				opened = true
+			case opened && block.Text == "</transcript>\n":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasBetaPrefix reports whether any comma-separated token in the anthropic-beta headers starts with prefix.
@@ -341,9 +372,9 @@ func logSlowAbort(reqCtx, ctx context.Context, started time.Time, origin transla
 	elapsed := time.Since(started)
 	switch {
 	case reqCtx != nil && errors.Is(reqCtx.Err(), context.Canceled) && elapsed >= slowCancelLogThreshold:
-		serverLogger.Warn("client cancelled request", "elapsed", elapsed.Round(time.Millisecond), "stream_opened", streamOpened, "chunks", chunks, "class", origin.Class, "kind", origin.Kind)
+		serverLogger.Warn("client cancelled request", "elapsed", elapsed.Round(time.Millisecond), "stream_opened", streamOpened, "chunks", chunks, "class", origin.Class, "kind", origin.Kind, "has_agent", origin.Agent != "")
 	case ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
-		serverLogger.Warn("request timed out waiting for upstream", "elapsed", elapsed.Round(time.Millisecond), "stream_opened", streamOpened, "chunks", chunks, "class", origin.Class, "kind", origin.Kind)
+		serverLogger.Warn("request timed out waiting for upstream", "elapsed", elapsed.Round(time.Millisecond), "stream_opened", streamOpened, "chunks", chunks, "class", origin.Class, "kind", origin.Kind, "has_agent", origin.Agent != "")
 	}
 }
 
