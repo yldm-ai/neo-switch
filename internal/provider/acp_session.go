@@ -54,7 +54,7 @@ const (
 	roleOther
 )
 
-// originRole returns the role of a request and the owner of the sessions it uses: the main thread, one agent, or one kind of background request, of one Claude Code session.
+// originRole returns the role of a request and the owner of the sessions it uses: the main thread, one agent, one kind of agent-scoped auxiliary/side_reply request, or one kind of session-level background request, of one Claude Code session.
 func originRole(o translate.Origin) (acpRole, string) {
 	switch {
 	case o.Class == "":
@@ -65,6 +65,9 @@ func originRole(o translate.Origin) (acpRole, string) {
 		}
 		return roleCompaction, o.Session + "\x00main"
 	case o.Agent != "":
+		if o.Class == "auxiliary" || o.Class == "side_reply" {
+			return roleOther, o.Session + "\x00agent\x00" + o.Agent + "\x00" + o.Class + "\x00" + o.Kind
+		}
 		return roleOther, o.Session + "\x00agent\x00" + o.Agent
 	case o.Class == "main":
 		return roleMain, o.Session + "\x00main"
@@ -485,7 +488,9 @@ func (c *acpConn) reapCompacted(owner, ccSession string, isMain bool, started ti
 		if old.forking > 0 || old.idleSince.After(started) {
 			return false
 		}
-		if old.owner == owner || (isMain && old.auxiliary && old.ccSession == ccSession) {
+		if old.owner == owner ||
+			(isMain && old.auxiliary && old.ccSession == ccSession) ||
+			(!isMain && (strings.HasPrefix(old.owner, owner+"\x00auxiliary\x00") || strings.HasPrefix(old.owner, owner+"\x00side_reply\x00"))) {
 			reaped = append(reaped, old)
 			return true
 		}
@@ -709,6 +714,8 @@ type acpExchange struct {
 	ccSession string
 	agent     string
 	auxiliary bool
+	// ephemeral marks one-shot requests (such as client-side Auto Mode safety checks) whose ACP sessions are closed immediately after delivery instead of occupying c.idle.
+	ephemeral bool
 	started   time.Time
 	// model is the model the request asked for (modelFor).
 	model string
@@ -722,8 +729,8 @@ type acpExchange struct {
 // end releases the connection. The session is kept for the conversation's next request only when answer is exactly the model turn Claude Code received and will send back; otherwise it is closed, since the next request could not match it, or would build on an answer Claude Code never saw. A compaction's session is closed too, and once its answer is delivered any older idle sessions of the compacted conversation are reaped as well.
 func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
 	defer x.c.release()
-	if !delivered || len(answer) == 0 || x.result.StopReason != acp.StopReasonEndTurn || x.role == roleCompaction {
-		if delivered && len(answer) > 0 && x.result.StopReason != acp.StopReasonEndTurn && x.role != roleCompaction {
+	if !delivered || len(answer) == 0 || x.result.StopReason != acp.StopReasonEndTurn || x.role == roleCompaction || x.ephemeral {
+		if delivered && len(answer) > 0 && x.result.StopReason != acp.StopReasonEndTurn && x.role != roleCompaction && !x.ephemeral {
 			acpLogger.Warn("Antigravity turn ended without end_turn; session will not be reused", "stop_reason", x.result.StopReason)
 		}
 		x.c.closeSessions([]*acpSession{x.session})

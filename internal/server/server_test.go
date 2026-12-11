@@ -525,3 +525,53 @@ func TestDecodeMidConversationToolChangesBetaHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeAutoModeCheckDetection(t *testing.T) {
+	checkBody := `{
+		"model":"claude-sonnet-5","max_tokens":64,
+		"messages":[{"role":"user","content":[
+			{"type":"text","text":"<transcript>\n"},
+			{"type":"text","text":"User: run tests\n"},
+			{"type":"text","text":"</transcript>\n"},
+			{"type":"text","text":"Answer yes or no."}
+		]}]
+	}`
+	withTools := `{
+		"model":"claude-sonnet-5","max_tokens":64,
+		"tools":[{"name":"Bash","input_schema":{"type":"object"}}],
+		"messages":[{"role":"user","content":[
+			{"type":"text","text":"<transcript>\n"},
+			{"type":"text","text":"</transcript>\n"}
+		]}]
+	}`
+	inlineTags := `{
+		"model":"claude-sonnet-5","max_tokens":64,
+		"messages":[{"role":"user","content":[{"type":"text","text":"<transcript>\nhi\n</transcript>\n"}]}]
+	}`
+	backend := &fakeBackend{
+		response: &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ok"}}},
+			FinishReason: genai.FinishReasonStop,
+		}}},
+	}
+	h := NewHandler(Config{Token: "secret", Backend: backend})
+	for _, tc := range []struct {
+		name, class, body string
+		want              bool
+	}{
+		{"client-side auto mode check", "auxiliary", checkBody, true},
+		{"main thread not auto mode check", "main", checkBody, false},
+		{"with tools not auto mode check", "auxiliary", withTools, false},
+		{"inline transcript tags not auto mode check", "auxiliary", inlineTags, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := post(t, h, "/v1/messages", tc.body, "X-Claude-Code-Request-Class", tc.class, "Authorization", "Bearer secret")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if backend.got.Origin.AutoModeCheck != tc.want {
+				t.Fatalf("AutoModeCheck=%v, want %v", backend.got.Origin.AutoModeCheck, tc.want)
+			}
+		})
+	}
+}

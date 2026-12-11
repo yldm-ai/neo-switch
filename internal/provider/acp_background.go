@@ -79,10 +79,16 @@ func (a *AntigravityACP) modelFor(c *acpConn, req translate.Request) string {
 	return a.background
 }
 
-// lowThinkingRequest reports whether a request should be capped at low thinking: every background-model request (prompt suggestions, titles) plus tool-bearing auxiliary summary-extraction (memory extraction, away summaries), which stays on the main model for tool quality but does not need high/xhigh reasoning depth that can push background jobs past Claude Code's cancellation timeout.
+// lowThinkingRequest reports whether a request should be capped at low thinking: client-side Auto Mode safety checks, every background-model request (prompt suggestions, titles), plus tool-bearing auxiliary summary-extraction (memory extraction, away summaries), which stays on the main model for tool quality but does not need high/xhigh reasoning depth that can push background jobs past Claude Code's cancellation timeout.
 func lowThinkingRequest(req translate.Request) bool {
+	if req.WebSearch != nil {
+		return false
+	}
 	o := req.Origin
-	if o.Class != "auxiliary" || o.Agent != "" || req.WebSearch != nil {
+	if o.AutoModeCheck {
+		return true
+	}
+	if o.Class != "auxiliary" || o.Agent != "" {
 		return false
 	}
 	return o.Kind == "followup-generation" || o.Kind == "summary-extraction"
@@ -92,6 +98,9 @@ func lowThinkingRequest(req translate.Request) bool {
 func backgroundRequest(req translate.Request) bool {
 	if !lowThinkingRequest(req) {
 		return false
+	}
+	if req.Origin.AutoModeCheck {
+		return true
 	}
 	return req.Origin.Kind != "summary-extraction" || req.Config == nil || len(req.Config.Tools) == 0
 }

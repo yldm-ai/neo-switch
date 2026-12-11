@@ -67,6 +67,8 @@ type Origin struct {
 	Kind string
 	// Agent is the subagent or workflow agent that sent the request (x-claude-code-agent-id).
 	Agent string
+	// AutoModeCheck is true when the request matches Claude Code's client-side Auto Mode safety check shape (auxiliary, tool-free, <transcript>...</transcript>), so backends can route it to the fast safeguard/background model at low thinking without keeping an ephemeral session in the idle pool.
+	AutoModeCheck bool
 }
 
 // thinkingLevels maps Claude Code's effort onto Gemini's thinking levels. Gemini has no level above XHIGH, so max shares it.

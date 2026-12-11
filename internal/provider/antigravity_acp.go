@@ -286,35 +286,32 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		return nil, err
 	}
 	c.touchMain(req.Origin.Session)
-	isBg := backgroundRequest(req)
+	reqModel, reqModelKind := a.requestSessionModel(c, req)
 	x := &acpExchange{
 		c:         c,
 		contents:  req.Contents,
-		model:     a.modelFor(c, req),
+		model:     reqModel,
 		ccSession: req.Origin.Session,
 		agent:     req.Origin.Agent,
 		auxiliary: req.Origin.Class == "auxiliary" && req.Origin.Agent == "",
+		ephemeral: req.Origin.AutoModeCheck,
 		started:   time.Now(),
 	}
 	x.role, x.owner = originRole(req.Origin)
 	keys := historyKeys(req.Contents)
-	pieces, continued := a.continuation(ctx, x, req, keys, isBg)
+	pieces, continued := a.continuation(ctx, x, req, keys, reqModelKind)
 	fresh := x.session == nil
 	for attempt := 0; attempt < 2; attempt++ {
 		if fresh {
-			kind := sessionModelMain
-			if isBg && x.model != a.model {
-				kind = sessionModelBackground
-			}
 			// Only NeoSwitch's own instructions go in the session system prompt; Claude Code's system instructions and tool definitions stay in the prompt (see acpAnswerInstructions).
-			if x.session, err = a.newSession(ctx, c, x.model, acpAnswerInstructions, kind); err != nil {
+			if x.session, err = a.newSession(ctx, c, x.model, acpAnswerInstructions, reqModelKind); err != nil {
 				c.release()
 				return nil, err
 			}
 			x.model = x.session.model
 			pieces = a.freshPieces(x.session, req, c.imagePrompts)
 			continued = ""
-			if x.role == roleOther && len(req.Contents) > 0 {
+			if x.role == roleOther && !x.ephemeral && len(req.Contents) > 0 {
 				x.branch = keys[len(req.Contents)-1]
 			}
 		}
@@ -328,7 +325,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			for _, prompt := range prompts {
 				size += len(prompt.text)
 			}
-			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind}
+			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind, "has_agent", req.Origin.Agent != "", "has_tools", req.Config != nil && len(req.Config.Tools) > 0, "model", x.session.model}
 			if fresh && x.reuseMiss != "" && x.reuseMiss != "first_turn" {
 				args = append(args, "reuse_miss", x.reuseMiss)
 			}
@@ -387,7 +384,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 					stale := x.session
 					go c.closeSessions([]*acpSession{stale})
 					x.session = nil
-					x.model = a.modelFor(c, req)
+					x.model, reqModelKind = a.requestSessionModel(c, req)
 					x.branch = ""
 					x.reuseMiss = "stale_session"
 					fresh = true
@@ -436,6 +433,10 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		args := []any{"bytes", len(rawAnswer), "reason", reason}
 		if reason == "envelope tail mismatch" {
 			args = append(args, "tail_shape", schemaTailShape(rawAnswer))
+		} else if reason == "multiple tool calls in tool_uses" {
+			if tools := detectedOfferedToolNames(rawAnswer, names); len(tools) > 0 {
+				args = append(args, "tools", strings.Join(tools, ","))
+			}
 		}
 		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", args...)
 	}
@@ -504,8 +505,23 @@ const acpCompactionSkipMany = "The conversation so far is in the previous messag
 // acpEnvelopeReminder nudges a continued session back to the JSON envelope format after a single plain-prose answer.
 const acpEnvelopeReminder = "Reminder: return exactly one JSON object and no markdown ({\"text\":\"...\"} or {\"tool_uses\":[...]}).\n\n"
 
+func (a *AntigravityACP) requestSessionModel(c *acpConn, req translate.Request) (string, sessionModelKind) {
+	if req.Origin.AutoModeCheck && req.WebSearch == nil {
+		return a.safeguardSessionModel(c)
+	}
+	model := a.modelFor(c, req)
+	if backgroundRequest(req) && model != a.model {
+		return model, sessionModelBackground
+	}
+	return model, sessionModelMain
+}
+
 // continuation claims or forks the idle session the request may continue, given the request's historyKeys, and returns what that session has not read yet: the system instructions and tool definitions when they changed, and the messages it does not hold. For compaction, it prefers forking a matching idle session (including bounded trailing prefix matches when Claude Code keeps preservedSegment verbatim) so the live owner session stays intact if compaction is cancelled or retried, falling back to claiming when session/fork is unavailable or fails. When a stale branched session would need multiple prompts to catch up and a closer idle fork source reduces the prompt count, it forks the closer source and closes the stale branch. It leaves x.session nil when there is none.
-func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req translate.Request, keys []string, isBg bool) ([]acpPiece, string) {
+func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req translate.Request, keys []string, forkKind sessionModelKind) ([]acpPiece, string) {
+	if x.ephemeral {
+		x.reuseMiss = "ephemeral"
+		return nil, ""
+	}
 	n := len(req.Contents)
 	if n < 2 {
 		x.reuseMiss = "first_turn"
@@ -560,10 +576,6 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 			instructions = ""
 		}
 		return len(acpPrompts(pieces, instructions, continued))
-	}
-	forkKind := sessionModelMain
-	if isBg && x.model != a.model {
-		forkKind = sessionModelBackground
 	}
 	var (
 		s       *acpSession
@@ -1324,8 +1336,8 @@ type acpConn struct {
 
 	started time.Time
 
-	mu   sync.Mutex
-	cond *sync.Cond
+	mu    sync.Mutex
+	cond  *sync.Cond
 	sinks map[acp.SessionId]func(acp.SessionUpdate)
 	// idle holds answered sessions waiting for the next request of their conversation.
 	idle []*acpSession

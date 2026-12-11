@@ -1149,3 +1149,42 @@ func TestACPCompactionPrefixReuseAndOrphanReaping(t *testing.T) {
 		}
 	})
 }
+
+func TestOriginRoleIsolatesAgentAuxiliaryAndSubagentCompactionReapsThem(t *testing.T) {
+	_, subOwner := originRole(translate.Origin{Session: "cc1", Class: "subagent", Agent: "sub-7"})
+	roleAux, auxOwner := originRole(translate.Origin{Session: "cc1", Class: "auxiliary", Kind: "summary-extraction", Agent: "sub-7"})
+	roleSide, sideOwner := originRole(translate.Origin{Session: "cc1", Class: "side_reply", Kind: "followup", Agent: "sub-7"})
+	if subOwner != "cc1\x00agent\x00sub-7" {
+		t.Fatalf("subOwner = %q", subOwner)
+	}
+	if roleAux != roleOther || auxOwner != "cc1\x00agent\x00sub-7\x00auxiliary\x00summary-extraction" {
+		t.Fatalf("aux originRole = (%v, %q)", roleAux, auxOwner)
+	}
+	if roleSide != roleOther || sideOwner != "cc1\x00agent\x00sub-7\x00side_reply\x00followup" {
+		t.Fatalf("side_reply originRole = (%v, %q)", roleSide, sideOwner)
+	}
+	if auxOwner == subOwner || sideOwner == subOwner {
+		t.Fatalf("agent-scoped auxiliary/side_reply owner collided with subagent owner %q", subOwner)
+	}
+
+	// Reaping a compacted subagent closes its own idle session and its agent-scoped auxiliary/side_reply sessions without touching other agents or main.
+	now := time.Now()
+	before := now.Add(-time.Minute)
+	c := &acpConn{
+		idle: []*acpSession{
+			{id: "sub-main", owner: subOwner, ccSession: "cc1", idleSince: before},
+			{id: "sub-aux", owner: auxOwner, ccSession: "cc1", idleSince: before},
+			{id: "sub-side", owner: sideOwner, ccSession: "cc1", idleSince: before},
+			{id: "other-agent", owner: "cc1\x00agent\x00sub-8", ccSession: "cc1", idleSince: before},
+			{id: "main-sess", owner: "cc1\x00main", ccSession: "cc1", main: true, idleSince: before},
+		},
+	}
+	c.reapCompacted(subOwner, "cc1", false, now)
+	var kept []string
+	for _, s := range c.idle {
+		kept = append(kept, string(s.id))
+	}
+	if !slices.Equal(kept, []string{"other-agent", "main-sess"}) {
+		t.Fatalf("reapCompacted kept %v, want [other-agent main-sess]", kept)
+	}
+}
