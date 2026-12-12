@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log/slog"
 	"maps"
@@ -325,7 +326,11 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			for _, prompt := range prompts {
 				size += len(prompt.text)
 			}
-			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind, "has_agent", req.Origin.Agent != "", "has_tools", req.Config != nil && len(req.Config.Tools) > 0, "model", x.session.model}
+			var maxTokens int32
+			if req.Config != nil {
+				maxTokens = req.Config.MaxOutputTokens
+			}
+			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind, "has_agent", req.Origin.Agent != "", "has_tools", req.Config != nil && len(req.Config.Tools) > 0, "callable_tools", len(answerToolNames(req)), "max_tokens", maxTokens, "model", x.session.model}
 			if fresh && x.reuseMiss != "" && x.reuseMiss != "first_turn" {
 				args = append(args, "reuse_miss", x.reuseMiss)
 				if x.reuseMiss == "key_mismatch" && x.missDetail.ownerIdle > 0 {
@@ -339,7 +344,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		}
 		targetLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
 		if lowThinkingRequest(req) {
-			// Fast background models like gemini-4-hydrogen offer xhigh, and tool-bearing auxiliary summary-extraction stays on the main model where high/xhigh thinking can outlive Claude Code's background timeout; keep them at low thinking.
+			// Fast background models like gemini-4-hydrogen offer xhigh, and auxiliary summary-extraction with callable tools or an agent ID stays on the main model where high/xhigh thinking can outlive Claude Code's background timeout; keep them at low thinking.
 			targetLevel = acp.SessionConfigValueId("low")
 		}
 		effectiveTarget := targetLevel
@@ -431,8 +436,12 @@ const acpProseToolUseRepair = "Your last answer put a tool call after plain text
 
 // repairToolUse recovers a malformed tool call and passes the repaired answer to onText. It returns rewroteSession=true only when it prompted x.session to rewrite the call, so callers do not penalize sessions for local schema or ephemeral tagged-quote repairs that never touched x.session. Stray quotes whose place the tool's parameters settle are escaped first, with no model (acp_schema_repair.go). For large non-truncated JSON syntax errors, it next tries fast tagged-quote disambiguation in an isolated ephemeral session (inserting only backslash bytes while preserving x.result and x.session); otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
 func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, rawAnswer string, names map[string]struct{}, malformed *malformedToolUseError, onText func(string)) (bool, error) {
-	if patched, escaped, reason, ok := escapeStrayQuotesBySchema(rawAnswer, malformed, answerToolShapes(req)); ok {
-		acpLogger.Warn("Antigravity left quotes unescaped in a tool call; escaped them by the tool's parameters", "bytes", len(rawAnswer), "quotes", escaped)
+	if patched, escaped, reason, multiReason, ok := escapeStrayQuotesBySchemaDetail(rawAnswer, malformed, answerToolShapes(req)); ok {
+		if escaped > 0 {
+			acpLogger.Warn("Antigravity left quotes unescaped in a tool call; escaped them by the tool's parameters", "bytes", len(rawAnswer), "quotes", escaped)
+		} else {
+			acpLogger.Warn("Antigravity mismatched closing punctuation in a multi-Edit tool batch; repaired locally", "bytes", len(rawAnswer))
+		}
 		onText(patched)
 		return false, nil
 	} else if len(rawAnswer) >= quoteRepairMinBytes {
@@ -440,9 +449,17 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		args := []any{"bytes", len(rawAnswer), "reason", reason}
 		if reason == "envelope tail mismatch" {
 			args = append(args, "tail_shape", schemaTailShape(rawAnswer))
+		} else if reason == "not a complete tool call" {
+			args = append(args, "tail_shape", schemaTailShape(rawAnswer), "stop_reason", x.result.StopReason)
 		} else if reason == "multiple tool calls in tool_uses" {
 			if tools := detectedOfferedToolNames(rawAnswer, names); len(tools) > 0 {
 				args = append(args, "tools", strings.Join(tools, ","))
+			}
+			if multiReason != "" {
+				args = append(args, "multi_reason", multiReason)
+				if multiReason == "tail mismatch" || multiReason == "element tail mismatch" {
+					args = append(args, "tail_shape", schemaTailShape(rawAnswer))
+				}
 			}
 		}
 		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", args...)
@@ -456,13 +473,13 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		} else {
 			acpLogger.Warn("Antigravity tagged quote repair did not resolve malformed tool call; checking fallback", "bytes", len(rawAnswer), "rounds", rounds, "elapsed", time.Since(started).Round(time.Millisecond), "error", malformed.cause)
 		}
-		if len(rawAnswer) >= largeRewriteGuardBytes {
-			if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) < largeRewriteMinRemaining {
-				acpLogger.Warn("Skipping full tool-call rewrite because remaining timeout budget is too small", "bytes", len(rawAnswer), "remaining", time.Until(deadline).Round(time.Second))
-				x.c.closeSessions([]*acpSession{x.session})
-				x.c.release()
-				return false, &translate.RetryableError{Message: "Antigravity returned a large malformed tool call and not enough time remained to rewrite it. Retrying."}
-			}
+	}
+	if len(rawAnswer) >= largeRewriteGuardBytes {
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) < largeRewriteMinRemaining {
+			acpLogger.Warn("Skipping full tool-call rewrite because remaining timeout budget is too small", "bytes", len(rawAnswer), "remaining", time.Until(deadline).Round(time.Second))
+			x.c.closeSessions([]*acpSession{x.session})
+			x.c.release()
+			return false, &translate.RetryableError{Message: "Antigravity returned a large malformed tool call and not enough time remained to rewrite it. Retrying."}
 		}
 	}
 	started := time.Now()
@@ -470,7 +487,11 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 	if lowThinkingRequest(req) || (x.session.defaultLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, x.session.defaultLevel)) {
 		repairLevel = acp.SessionConfigValueId("low")
 	}
-	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", "bytes", len(rawAnswer), "level", repairLevel, "error", malformed.cause)
+	rewriteArgs := []any{"bytes", len(rawAnswer), "level", repairLevel, "error", malformed.cause}
+	if errors.Is(malformed.cause, io.ErrUnexpectedEOF) {
+		rewriteArgs = append(rewriteArgs, "tail_shape", schemaTailShape(rawAnswer), "stop_reason", x.result.StopReason)
+	}
+	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", rewriteArgs...)
 	repair := fmt.Sprintf(acpToolUseRepair, malformed.cause)
 	if malformed.afterProse {
 		repair = acpProseToolUseRepair

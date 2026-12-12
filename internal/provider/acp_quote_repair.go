@@ -30,7 +30,7 @@ var (
 	quoteRepairStepTimeout = 25 * time.Second
 	// quoteRepairTotalTimeout bounds the entire multi-round tagged-quote repair pass.
 	quoteRepairTotalTimeout = 45 * time.Second
-	// largeRewriteGuardBytes is the payload size above which a full rewrite is skipped when remaining ctx time is too small to finish.
+	// largeRewriteGuardBytes is the payload size above which any full rewrite (including unexpected EOF or afterProse) is skipped when remaining ctx time (request deadline for unshared turns, acpTurnLifetime for shared turns) is too small to finish.
 	largeRewriteGuardBytes = 32 * 1024
 	// largeRewriteMinRemaining is the minimum remaining ctx deadline required to attempt a full rewrite of a large tool call.
 	largeRewriteMinRemaining = 4 * time.Minute

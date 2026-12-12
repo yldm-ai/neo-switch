@@ -60,6 +60,21 @@ func TestBackgroundRequestsUseTheBackgroundModel(t *testing.T) {
 			t.Errorf("%s: answered by %s, want %s", tc.name, got.model, tc.want)
 		}
 	}
+	// Session-level summary-extraction carrying tools with tool_choice: none has no callable tools and routes to the background model, while agent-scoped summary-extraction still keeps the main model.
+	for _, tc := range []struct {
+		name   string
+		origin translate.Origin
+		want   string
+	}{
+		{"session summary with tool_choice none", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction"}, "gemini-a-flash"},
+		{"agent summary with tool_choice none stays on main", translate.Origin{Session: "s", Class: "auxiliary", Kind: "summary-extraction", Agent: "sub-1"}, DefaultModel},
+	} {
+		req := originRequest(tc.name, tc.origin, true)
+		req.Config.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}}
+		if got := askModel(t, a, req); got.model != tc.want || got.level != "low" {
+			t.Errorf("%s: got %+v, want model %s level low", tc.name, got, tc.want)
+		}
+	}
 }
 
 // A session is continued only by a request for the model that answers it. Requests of one owner can ask for different models: a session title and memory extraction are both summary-extraction, without and with tools.

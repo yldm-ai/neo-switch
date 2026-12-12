@@ -106,8 +106,12 @@ var (
 	schemaElemNameFirstTail = regexp.MustCompile(`(\}\s*\})\s*$`)
 	// schemaElemInputFirstTail closes one input-first element inside a multi-call tool_uses array, capturing the clean tail and tool name.
 	schemaElemInputFirstTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\})\s*$`)
-	// schemaArrayCloseTail closes the outer array and envelope without extra-brace stripping.
+	// schemaElemInputFirstMissingBraceTail matches the anchored input-first last Edit element inside a multi-Edit tool_uses array that omitted its closing `}` before `]}` (`},"name":"Edit"]}`). Restricted to anchored input-first Edit so unanchored name-first `}]}` can never steal a closing brace from string content.
+	schemaElemInputFirstMissingBraceTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"Edit")\s*$`)
+	// schemaArrayCloseTail closes the outer array and envelope without extra-brace stripping (used when trailing text is present).
 	schemaArrayCloseTail = regexp.MustCompile(`(\]\s*\})\s*$`)
+	// schemaMultiArrayCloseTail closes a multi-Edit outer array and envelope, optionally stripping a stray `]}` or 1-2 stray closing braces after the anchored `]}` (capturing the stray suffix in group 2 so callers know whether punctuation was actually stripped).
+	schemaMultiArrayCloseTail = regexp.MustCompile(`(\]\s*\})\s*(\]\s*\}|\}{1,2})?\s*$`)
 	// schemaMultiEditMissingBracketTail closes a multi-Edit tool_uses array whose last element is anchored input-first (`,"name":"Edit"}}`) and omitted the closing `]` before the final `}`.
 	schemaMultiEditMissingBracketTail = regexp.MustCompile(`\}\s*,\s*"name"\s*:\s*"Edit"\s*\}\s*(\})\s*$`)
 	// schemaToolNameField extracts tool names from malformed envelopes for bounded, allowlist-filtered diagnostics.
@@ -195,13 +199,19 @@ func hasUnescapedMatch(s string, pat *regexp.Regexp) bool {
 
 // escapeStrayQuotesBySchema returns rawAnswer with the stray quotes in its tool call(s) escaped (accepting "tool_use":{...}, "tool_uses":{...}, single-element "tool_uses":[{...}], or homogeneous multi-Edit "tool_uses":[{...},...], with either "name" or "input" first and optional leading or trailing "text"), and how many it escaped. ok is false, with the reason, when the answer is not one such call or the ends of its values are not certain.
 func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape) (patched string, escaped int, reason string, ok bool) {
+	patched, escaped, reason, _, ok = escapeStrayQuotesBySchemaDetail(rawAnswer, malformed, shapes)
+	return patched, escaped, reason, ok
+}
+
+// escapeStrayQuotesBySchemaDetail is escapeStrayQuotesBySchema plus a static sub-reason when a multi-call tool_uses batch is rejected by repairMultiEditArray.
+func escapeStrayQuotesBySchemaDetail(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape) (patched string, escaped int, reason, multiReason string, ok bool) {
 	if malformed == nil || malformed.afterProse || errors.Is(malformed.cause, io.ErrUnexpectedEOF) {
-		return "", 0, "not a complete tool call", false
+		return "", 0, "not a complete tool call", "", false
 	}
 	clean := strings.TrimSpace(stripCodeFence(rawAnswer))
 	envHead := schemaEnvelopeHead.FindStringSubmatchIndex(clean)
 	if envHead == nil {
-		return "", 0, "envelope head mismatch", false
+		return "", 0, "envelope head mismatch", "", false
 	}
 	hasLeadingText := envHead[2] >= 0
 	work := clean
@@ -228,13 +238,14 @@ func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseErro
 	var body, cleanTail string
 	if inArray {
 		if hasUnescapedMatch(work[arrayOpen+1:], schemaNextEnvelope) {
-			return "", 0, "multiple envelopes", false
+			return "", 0, "multiple envelopes", "", false
 		}
 		if hasUnescapedMatch(work[arrayOpen+1:], schemaNextCall) {
-			if patched, escaped, ok := repairMultiEditArray(work, arrayOpen, trailingText, shapes); ok {
-				return patched, escaped, "", true
+			if patched, escaped, subReason, ok := repairMultiEditArray(work, arrayOpen, trailingText, shapes); ok {
+				return patched, escaped, "", "", true
+			} else {
+				return "", 0, "multiple tool calls in tool_uses", subReason, false
 			}
-			return "", 0, "multiple tool calls in tool_uses", false
 		}
 	}
 	if callHead := schemaCallHead.FindStringSubmatchIndex(work[callStart:]); callHead != nil {
@@ -254,12 +265,12 @@ func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseErro
 		} else if !inArray && trailingText == "" {
 			extra := schemaToolUseExtraBracketTail.FindStringSubmatchIndex(work[bodyStart:])
 			if extra == nil {
-				return "", 0, "envelope tail mismatch", false
+				return "", 0, "envelope tail mismatch", "", false
 			}
 			body = work[bodyStart : bodyStart+extra[0]]
 			cleanTail = work[bodyStart+extra[2]:bodyStart+extra[3]] + work[bodyStart+extra[4]:bodyStart+extra[5]]
 		} else {
-			return "", 0, "envelope tail mismatch", false
+			return "", 0, "envelope tail mismatch", "", false
 		}
 	} else if inputHead := schemaInputFirstHead.FindStringIndex(work[callStart:]); inputHead != nil {
 		bodyStart = callStart + inputHead[1]
@@ -281,30 +292,30 @@ func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseErro
 		} else if !inArray && trailingText == "" {
 			extra := schemaInputFirstObjExtraBracketTail.FindStringSubmatchIndex(work[bodyStart:])
 			if extra == nil {
-				return "", 0, "envelope tail mismatch", false
+				return "", 0, "envelope tail mismatch", "", false
 			}
 			name = work[bodyStart+extra[4] : bodyStart+extra[5]]
 			body = work[bodyStart : bodyStart+extra[0]]
 			cleanTail = work[bodyStart+extra[2]:bodyStart+extra[3]] + work[bodyStart+extra[6]:bodyStart+extra[7]]
 		} else {
-			return "", 0, "envelope tail mismatch", false
+			return "", 0, "envelope tail mismatch", "", false
 		}
 	} else {
-		return "", 0, "call head mismatch", false
+		return "", 0, "call head mismatch", "", false
 	}
 	if hasUnescapedMatch(body, schemaNextEnvelope) {
-		return "", 0, "multiple envelopes", false
+		return "", 0, "multiple envelopes", "", false
 	}
 	shape, known := shapes[name]
 	if !known {
-		return "", 0, "tool has no parameter schema", false
+		return "", 0, "tool has no parameter schema", "", false
 	}
 	repairedBody, seen, escaped, reason := repairInputBody(body, shape)
 	if reason != "" {
-		return "", 0, reason, false
+		return "", 0, reason, "", false
 	}
 	if escaped == 0 {
-		return "", 0, "no stray quote found", false
+		return "", 0, "no stray quote found", "", false
 	}
 	var out strings.Builder
 	out.WriteString(work[:bodyStart])
@@ -319,31 +330,41 @@ func escapeStrayQuotesBySchema(rawAnswer string, malformed *malformedToolUseErro
 	}
 	patched = out.String()
 	if reason := checkRepairedCalls(patched, []repairedCallSpec{{name: name, shape: shape, seen: seen}}); reason != "" {
-		return "", 0, reason, false
+		return "", 0, reason, "", false
 	}
-	return patched, escaped, "", true
+	return patched, escaped, "", "", true
 }
 
 // repairMultiEditArray escapes stray quotes across a homogeneous parallel Edit batch in tool_uses:[...].
-// Restricting multi-call splitting strictly to homogeneous Edit batches avoids prompt-injection escalation from a single Write/Edit document into Bash or Write calls while covering parallel Edit batches observed in long workflows.
-func repairMultiEditArray(work string, arrayOpen int, trailingText string, shapes map[string]toolShape) (string, int, bool) {
+// Restricting multi-call splitting strictly to homogeneous Edit batches avoids prompt-injection escalation from a single Write/Edit document into Bash or Write calls while covering parallel Edit batches observed in long workflows. On rejection it returns a static, content-free sub-reason for diagnostics.
+func repairMultiEditArray(work string, arrayOpen int, trailingText string, shapes map[string]toolShape) (string, int, string, bool) {
 	editShape, hasEdit := shapes["Edit"]
 	if !hasEdit || arrayOpen < 0 {
-		return "", 0, false
+		return "", 0, "no edit schema", false
 	}
 	var arrayBody, arrayClose string
-	if closeMatch := schemaArrayCloseTail.FindStringSubmatchIndex(work[arrayOpen+1:]); closeMatch != nil {
+	tailRepaired := false
+	if trailingText == "" {
+		if closeMatch := schemaMultiArrayCloseTail.FindStringSubmatchIndex(work[arrayOpen+1:]); closeMatch != nil {
+			arrayBody = work[arrayOpen+1 : arrayOpen+1+closeMatch[0]]
+			arrayClose = work[arrayOpen+1+closeMatch[2] : arrayOpen+1+closeMatch[3]]
+			if closeMatch[4] >= 0 && closeMatch[5] > closeMatch[4] {
+				tailRepaired = true
+			}
+		} else if mb := schemaMultiEditMissingBracketTail.FindStringSubmatchIndex(work[arrayOpen+1:]); mb != nil {
+			arrayBody = work[arrayOpen+1 : arrayOpen+1+mb[2]]
+			arrayClose = "]}"
+			tailRepaired = true
+		} else {
+			return "", 0, "tail mismatch", false
+		}
+	} else {
+		closeMatch := schemaArrayCloseTail.FindStringSubmatchIndex(work[arrayOpen+1:])
+		if closeMatch == nil {
+			return "", 0, "tail mismatch", false
+		}
 		arrayBody = work[arrayOpen+1 : arrayOpen+1+closeMatch[0]]
 		arrayClose = work[arrayOpen+1+closeMatch[2] : arrayOpen+1+closeMatch[3]]
-	} else if trailingText == "" {
-		mb := schemaMultiEditMissingBracketTail.FindStringSubmatchIndex(work[arrayOpen+1:])
-		if mb == nil {
-			return "", 0, false
-		}
-		arrayBody = work[arrayOpen+1 : arrayOpen+1+mb[2]]
-		arrayClose = "]}"
-	} else {
-		return "", 0, false
 	}
 	// Split on every unescaped call boundary first (without filtering by known schemas) so an unknown tool in the middle is never swallowed into an earlier Edit.
 	var splitCommas []int
@@ -358,7 +379,7 @@ func repairMultiEditArray(work string, arrayOpen int, trailingText string, shape
 		}
 	}
 	if len(splitCommas) == 0 {
-		return "", 0, false
+		return "", 0, "no call separator", false
 	}
 	var out strings.Builder
 	out.WriteString(work[:arrayOpen+1])
@@ -380,31 +401,40 @@ func repairMultiEditArray(work string, arrayOpen int, trailingText string, shape
 			head = trimmed[:callHead[1]]
 			tailIdx := schemaElemNameFirstTail.FindStringSubmatchIndex(trimmed[callHead[1]:])
 			if tailIdx == nil {
-				return "", 0, false
+				return "", 0, "element tail mismatch", false
 			}
 			elemBody = trimmed[callHead[1] : callHead[1]+tailIdx[0]]
 			tail = trimmed[callHead[1]+tailIdx[2] : callHead[1]+tailIdx[3]]
 		} else if inputHead := schemaInputFirstHead.FindStringIndex(trimmed); inputHead != nil {
 			head = trimmed[:inputHead[1]]
-			tailIdx := schemaElemInputFirstTail.FindStringSubmatchIndex(trimmed[inputHead[1]:])
-			if tailIdx == nil {
-				return "", 0, false
+			if tailIdx := schemaElemInputFirstTail.FindStringSubmatchIndex(trimmed[inputHead[1]:]); tailIdx != nil {
+				name = trimmed[inputHead[1]+tailIdx[4] : inputHead[1]+tailIdx[5]]
+				elemBody = trimmed[inputHead[1] : inputHead[1]+tailIdx[0]]
+				tail = trimmed[inputHead[1]+tailIdx[2] : inputHead[1]+tailIdx[3]]
+			} else if idx == len(splitCommas) {
+				mb := schemaElemInputFirstMissingBraceTail.FindStringSubmatchIndex(trimmed[inputHead[1]:])
+				if mb == nil {
+					return "", 0, "element tail mismatch", false
+				}
+				name = "Edit"
+				elemBody = trimmed[inputHead[1] : inputHead[1]+mb[0]]
+				tail = trimmed[inputHead[1]+mb[2]:inputHead[1]+mb[3]] + "}"
+				tailRepaired = true
+			} else {
+				return "", 0, "element tail mismatch", false
 			}
-			name = trimmed[inputHead[1]+tailIdx[4] : inputHead[1]+tailIdx[5]]
-			elemBody = trimmed[inputHead[1] : inputHead[1]+tailIdx[0]]
-			tail = trimmed[inputHead[1]+tailIdx[2] : inputHead[1]+tailIdx[3]]
 		} else {
-			return "", 0, false
+			return "", 0, "element head mismatch", false
 		}
 		if name != "Edit" {
-			return "", 0, false
+			return "", 0, "non-edit tool", false
 		}
 		if hasUnescapedMatch(elemBody, schemaNextCall) || hasUnescapedMatch(elemBody, schemaNextEnvelope) {
-			return "", 0, false
+			return "", 0, "nested call boundary", false
 		}
 		repairedBody, seen, n, reason := repairInputBody(elemBody, editShape)
 		if reason != "" {
-			return "", 0, false
+			return "", 0, reason, false
 		}
 		totalEscaped += n
 		specs = append(specs, repairedCallSpec{name: name, shape: editShape, seen: seen})
@@ -418,8 +448,11 @@ func repairMultiEditArray(work string, arrayOpen int, trailingText string, shape
 			segStart = segEnd + 1
 		}
 	}
-	if totalEscaped == 0 || len(specs) < 2 {
-		return "", 0, false
+	if (totalEscaped == 0 && !tailRepaired) || len(specs) < 2 {
+		if len(specs) < 2 {
+			return "", 0, "fewer than two calls", false
+		}
+		return "", 0, "no stray quote found", false
 	}
 	if trailingText != "" {
 		out.WriteString(arrayClose[:len(arrayClose)-1])
@@ -430,9 +463,9 @@ func repairMultiEditArray(work string, arrayOpen int, trailingText string, shape
 	}
 	patched := out.String()
 	if reason := checkRepairedCalls(patched, specs); reason != "" {
-		return "", 0, false
+		return "", 0, reason, false
 	}
-	return patched, totalEscaped, true
+	return patched, totalEscaped, "", true
 }
 
 // repairInputBody escapes stray quotes in the JSON object body of one tool call's input according to shape.
