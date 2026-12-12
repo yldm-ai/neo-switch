@@ -614,7 +614,7 @@ func decodeRawToolCalls(raw json.RawMessage) ([]acpToolCall, error) {
 	}
 }
 
-// parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object, trailing-text, or non-JSON answers are likewise not exact; 1-2 stray closing braces after one complete envelope, or a stray ] / ]} after one complete tool envelope, drop nothing and keep exact = true.
+// parseAnswer parses the JSON envelope the prompt asks for, and reports whether the answer was exactly one clean envelope. An answer that is not JSON at all is passed through as text, since a readable answer beats an error. Models sometimes write more than one top-level object, typically repeating a tool call; the objects are read in order, their texts joined, and only tool calls from the first object carrying calls are kept, because a second top-level object with a different call comes from a model that lost track. Exact duplicate calls within a single tool_uses array are also deduplicated and mark exact = false so the session is not reused with mismatched call counts. Multi-object, trailing-text, or non-JSON answers are likewise not exact; 1-2 stray closing braces after one complete envelope, a stray ] / ]} after one complete tool envelope, or a single missing/extra closing bracket or outer brace on a complete end_turn tool envelope drop nothing and keep exact = true.
 func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 	parts, detail, err := parseAnswerDetail(raw)
 	return parts, detail.exact, err
@@ -684,6 +684,32 @@ func repairToolUsesArrayTail(s string) (fixed, kind string, ok bool) {
 	return "", "", false
 }
 
+// repairToolEnvelopeMissingOuterBrace recovers a single missing final `}` at EOF on a complete tool envelope whose inner `tool_uses:[...]` array already closed with `]` or whose inner `tool_use(s):{...}` object already closed with `}`. Callers must run this only on end_turn without an unclosed code fence and verify the result decodes cleanly as one complete envelope with valid tool calls.
+func repairToolEnvelopeMissingOuterBrace(s string) (fixed, kind string, ok bool) {
+	trimmed := strings.TrimSpace(s)
+	if toolUsesArrayStart.MatchString(trimmed) && strings.HasSuffix(trimmed, "]") {
+		return trimmed + "}", "missing_outer_brace", true
+	}
+	if toolUsesObjectStart.MatchString(trimmed) && strings.HasSuffix(trimmed, "}") {
+		return trimmed + "}", "missing_outer_brace", true
+	}
+	return "", "", false
+}
+
+// hasUnclosedCodeFence reports whether raw starts with a markdown code fence that has no matching closing fence, which indicates truncated output rather than a complete envelope missing one outer brace.
+func hasUnclosedCodeFence(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "```") {
+		return false
+	}
+	body := strings.TrimPrefix(trimmed, "```")
+	newline := strings.IndexByte(body, '\n')
+	if newline < 0 {
+		return true
+	}
+	return !strings.HasSuffix(strings.TrimSpace(body[newline+1:]), "```")
+}
+
 // validToolCallsEnvelope reports whether envelope holds at least one tool call whose name is non-empty and whose input is a JSON object (or omitted/null).
 func validToolCallsEnvelope(envelope acpEnvelope) bool {
 	calls, err := decodeEnvelopeToolCalls(envelope)
@@ -706,6 +732,10 @@ func validToolCallsEnvelope(envelope acpEnvelope) bool {
 }
 
 func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
+	return parseAnswerDetailWithStop(raw, acp.StopReasonEndTurn)
+}
+
+func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.Part, answerParseDetail, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, answerParseDetail{}, errEmptyACPAnswer
 	}
@@ -717,8 +747,15 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 		repaired := repairJSONStrings(clean)
 		var err error
 		envelopes, complete, trailing, err = decodeEnvelopes(repaired)
-		if len(envelopes) == 0 && !errors.Is(err, io.ErrUnexpectedEOF) {
-			if fixed, kind, ok := repairToolUsesArrayTail(repaired); ok {
+		if len(envelopes) == 0 {
+			var fixed, kind string
+			var ok bool
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				fixed, kind, ok = repairToolUsesArrayTail(repaired)
+			} else if stopReason == acp.StopReasonEndTurn && !hasUnclosedCodeFence(raw) {
+				fixed, kind, ok = repairToolEnvelopeMissingOuterBrace(repaired)
+			}
+			if ok {
 				if fixedEnvelopes, fixedComplete, fixedTrailing, fixedErr := decodeEnvelopes(fixed); fixedErr == nil && fixedComplete && len(fixedEnvelopes) == 1 && validToolCallsEnvelope(fixedEnvelopes[0]) {
 					envelopes, complete, trailing, err = fixedEnvelopes, true, fixedTrailing, nil
 					repairedTail = kind
@@ -1151,7 +1188,7 @@ func acpAnswerPartsDetail(raw string, result acp.PromptResponse, names map[strin
 	if result.StopReason == acp.StopReasonEndTurn && toolUseAfterProse(raw, names) {
 		return nil, answerParseDetail{}, &malformedToolUseError{cause: errors.New("tool call written after plain text"), afterProse: true}
 	}
-	parts, detail, err := parseAnswerDetail(raw)
+	parts, detail, err := parseAnswerDetailWithStop(raw, result.StopReason)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
 		return nil, answerParseDetail{}, nil
 	}

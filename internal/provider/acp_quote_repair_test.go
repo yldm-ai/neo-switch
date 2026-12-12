@@ -144,24 +144,28 @@ func TestACPTaggedQuoteRepairLargeToolCall(t *testing.T) {
 }
 
 func TestACPTaggedQuoteRepairSkipsLargeRewriteWhenDeadlineTight(t *testing.T) {
-	a := newFakeACP(t, "tool-malformed-large-unfixable")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_, err := a.Generate(ctx, textRequest("write huge doc"))
-	var retryable *translate.RetryableError
-	if !errors.As(err, &retryable) {
-		t.Fatalf("err=%v, want *translate.RetryableError when remaining deadline is too small for large rewrite", err)
-	}
-	// Connection refcount must be released cleanly.
-	a.mu.Lock()
-	c := a.conn
-	a.mu.Unlock()
-	if c != nil {
-		c.mu.Lock()
-		active := c.active
-		c.mu.Unlock()
-		if active != 0 {
-			t.Fatalf("c.active=%d after early retryable error, want 0", active)
-		}
+	for _, mode := range []string{"tool-malformed-large-unfixable", "tool-malformed-large-eof"} {
+		t.Run(mode, func(t *testing.T) {
+			a := newFakeACP(t, mode)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := a.Generate(ctx, textRequest("write huge doc"))
+			var retryable *translate.RetryableError
+			if !errors.As(err, &retryable) {
+				t.Fatalf("err=%v, want *translate.RetryableError when remaining deadline is too small for large rewrite", err)
+			}
+			// Connection refcount must be released cleanly.
+			a.mu.Lock()
+			c := a.conn
+			a.mu.Unlock()
+			if c != nil {
+				c.mu.Lock()
+				active := c.active
+				c.mu.Unlock()
+				if active != 0 {
+					t.Fatalf("c.active=%d after early retryable error, want 0", active)
+				}
+			}
+		})
 	}
 }

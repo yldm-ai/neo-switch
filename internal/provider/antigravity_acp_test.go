@@ -667,6 +667,12 @@ func runFakeACP(mode string) {
 				default:
 					p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
 				}
+			case "tool-malformed-large-eof":
+				if strings.Contains(text, "was not valid JSON") {
+					p.answer = `{"tool_use":{"name":"Write","input":{"file_path":"rewritten.md","content":"full-rewrite"}}}`
+				} else {
+					p.answer = `{"tool_uses":[{"name":"Write","input":{"file_path":"doc.md","content":"` + strings.Repeat("x", 40000)
+				}
 			case "thought":
 				p.thought = "First thought.| Second thought."
 				p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])

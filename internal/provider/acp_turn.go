@@ -404,7 +404,7 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 			} else if decoder.extraClosing != "" {
 				acpLogger.Warn("Antigravity answered with extra closing punctuation after the JSON envelope; keeping session", "extra_closing", decoder.extraClosing)
 			} else if decoder.repairedTail != "" {
-				acpLogger.Warn("Antigravity mismatched a closing bracket at the end of a tool envelope; repaired locally and keeping session", "tail_fix", decoder.repairedTail)
+				acpLogger.Warn("Antigravity mismatched a closing bracket or brace at the end of a tool envelope; repaired locally and keeping session", "tail_fix", decoder.repairedTail)
 			}
 			t.complete(x, acpFinalResponse(parts, x.result), decoder.answer, decoder.exact)
 			return

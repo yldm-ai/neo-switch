@@ -13,8 +13,8 @@ import (
 //
 // Claude Code's hint headers (translate.Origin) tell the requests apart:
 //   - A prompt suggestion is class auxiliary, kind followup-generation.
-//   - A session title and Claude Code's other tool-free side queries are kind summary-extraction without tools.
-//   - Memory extraction and the away summary are summary-extraction too, but forked with the main thread's tools. The two cannot be told apart, so both keep the main model.
+//   - A session title and Claude Code's other side queries without callable tools (no tools declared, or tool_choice: none) are kind summary-extraction.
+//   - Memory extraction and agent-scoped summary-extraction with callable tools stay on the main model.
 
 // DefaultBackgroundModel is the preferred model for background requests and Auto Mode safeguards unless NEOSWITCH_BACKGROUND_MODEL names another model.
 const DefaultBackgroundModel = "gemini-4-hydrogen"
@@ -79,7 +79,7 @@ func (a *AntigravityACP) modelFor(c *acpConn, req translate.Request) string {
 	return a.background
 }
 
-// lowThinkingRequest reports whether a request should be capped at low thinking: client-side Auto Mode safety checks, every background-model request (prompt suggestions, titles), plus auxiliary summary-extraction (session-level memory extraction / away summaries and agent-scoped subagent progress summaries), which stay on the main model when carrying tools or an agent ID but do not need high/xhigh reasoning depth that can push background jobs past Claude Code's cancellation timeout.
+// lowThinkingRequest reports whether a request should be capped at low thinking: client-side Auto Mode safety checks, every background-model request (prompt suggestions, titles), plus auxiliary summary-extraction (session-level memory extraction / away summaries and agent-scoped subagent progress summaries), which stay on the main model when carrying callable tools or an agent ID but do not need high/xhigh reasoning depth that can push background jobs past Claude Code's cancellation timeout.
 func lowThinkingRequest(req translate.Request) bool {
 	if req.WebSearch != nil {
 		return false
@@ -105,5 +105,5 @@ func backgroundRequest(req translate.Request) bool {
 	if req.Origin.Agent != "" {
 		return false
 	}
-	return req.Origin.Kind != "summary-extraction" || req.Config == nil || len(req.Config.Tools) == 0
+	return req.Origin.Kind != "summary-extraction" || len(answerToolNames(req)) == 0
 }
